@@ -3,11 +3,12 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <UseWPF>true</UseWPF>
-    <StartupObject>TapeWinNET.App</StartupObject>
-    <PlatformTarget>x64</PlatformTarget>
+	<Nullable>enable</Nullable>
+	<ImplicitUsings>enable</ImplicitUsings>
+	<UseWPF>true</UseWPF>
+	<StartupObject>TapeWinNET.App</StartupObject>
+	<PlatformTarget>x64</PlatformTarget>
+	<ApplicationIcon>Resources\tape_drive.ico</ApplicationIcon>
 	<AssemblyName>TapeWin</AssemblyName>
 	<!-- TapeNET 2.0: override the shared 1.2.x version baseline from Versioning.targets (matches tapecon) -->
 	<VersionBase>2.0.0</VersionBase>
@@ -32,6 +33,10 @@
 
   <ItemGroup>
     <None Remove="4nxbxwuu.xfh~" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Resources\tape_drive.ico" />
   </ItemGroup>
 
   <!-- Help content embedded into the assembly for EmbeddedResourceHelpContentSource -->

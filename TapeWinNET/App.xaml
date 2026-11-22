@@ -15,14 +15,11 @@
                 <ResourceDictionary Source="pack://application:,,,/Markdig.Wpf;component/Themes/Generic.xaml" />
             </ResourceDictionary.MergedDictionaries>
 
-            <!-- Default style for all Windows - sets application icon -->
+            <!-- Default style for all Windows - use the same .ico as the app EXE resource -->
             <!-- Note: Icon is also set programmatically in App.xaml.cs via TapeIcons.GetTapeDriveIcon() -->
-            <!-- Uncomment below to use an .ico file from Resources folder: -->
-            <!--
             <Style TargetType="Window">
-                <Setter Property="Icon" Value="/Resources/tape_drive.ico"/>
+                <Setter Property="Icon" Value="Resources/tape_drive.ico"/>
             </Style>
-            -->
 
             <!-- Common styles -->
             <Style x:Key="TreeViewItemStyle" TargetType="TreeViewItem">
