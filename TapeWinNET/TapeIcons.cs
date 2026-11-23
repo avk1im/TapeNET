@@ -46,6 +46,49 @@ internal static class IconLoader
         }
     }
 
+    public static IReadOnlyList<BitmapSource> LoadDeviceClassIcons(Guid classGuid, IEnumerable<int> sizes)
+    {
+        var requestedSizes = sizes
+            .Where(s => s > 0)
+            .Distinct()
+            .OrderBy(s => s)
+            .ToArray();
+
+        if (requestedSizes.Length == 0)
+            return [];
+
+        BitmapSource? largeIcon = LoadDeviceClassIcon(classGuid, large: true);
+        BitmapSource? smallIcon = LoadDeviceClassIcon(classGuid, large: false);
+
+        var results = new List<BitmapSource>(requestedSizes.Length);
+        var seenDimensions = new HashSet<(int Width, int Height)>();
+
+        foreach (int size in requestedSizes)
+        {
+            // Prefer smallIcon for <= 24px, largeIcon for >= 32px
+            BitmapSource? candidate = size >= 32
+                ? (largeIcon ?? smallIcon)
+                : (smallIcon ?? largeIcon);
+
+            if (candidate == null)
+                continue;
+
+            BitmapSource frame = candidate.PixelWidth == size && candidate.PixelHeight == size
+                ? candidate
+                : ResizeImageSource(candidate, size, size);
+
+            if (!seenDimensions.Add((frame.PixelWidth, frame.PixelHeight)))
+                continue;
+
+            if (frame.CanFreeze && !frame.IsFrozen)
+                frame.Freeze();
+
+            results.Add(frame);
+        }
+
+        return results;
+    }
+
     private static BitmapSource? CreateBitmapSourceFromHIcon(IntPtr hIcon)
     {
         if (hIcon == IntPtr.Zero)
@@ -93,6 +136,15 @@ public static class TapeIcons
     public static BitmapSource? GetTapeDriveIcon(bool large)
     {
         return IconLoader.LoadDeviceClassIcon(GUID_DEVCLASS_TAPEDRIVE, large);
+    }
+
+    /// <summary>
+    /// Loads multiple sizes of the tape drive class icon for packaging into a multi-resolution .ico file.
+    /// </summary>
+    public static IReadOnlyList<BitmapSource> GetTapeDriveIcons(params int[] sizes)
+    {
+        int[] targetSizes = sizes.Length > 0 ? sizes : [16, 24, 32, 48, 256];
+        return IconLoader.LoadDeviceClassIcons(GUID_DEVCLASS_TAPEDRIVE, targetSizes);
     }
 
     public static BitmapSource? GetTapeMediaIcon(bool large)
