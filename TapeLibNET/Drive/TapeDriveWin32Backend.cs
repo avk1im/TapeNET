@@ -69,6 +69,9 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
     //  DRIVE-level capability, decoupled from RefreshMediaParams use — calibration may call it too.
     //  Reset in LtoClose (session), NOT in UnloadMedia.
     private bool? m_ltoCapacitySupported;
+    // Does the drive support Programmable Early Warning (PEWS changeable)? null = unprobed.
+    //  DRIVE-level capability, see ProbeProgrammableEarlyWarningSupport. Reset in LtoClose.
+    private bool? m_pewsSupported;
     // Set once Capacity < Remaining (classic AIT transposition) OR Capacity collapses below the
     //  anchored physical max. Latches the correction schema on for the rest of the mount, so we
     //  never trust tape.sys's raw figures again on this cartridge. Reset in UnloadMedia + Close.
@@ -109,6 +112,9 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
 
     private const int c_maxPollDelayMs = 1000;
     private const int c_maxQueryRetries = 10;
+
+    // While polling a waitable error, re-ask the drive whether a cartridge is present at most this often
+    private const int c_mediaPresenceCheckIntervalMs = 2000;
 
     private static readonly WIN32_ERROR[] c_retryableErrors = [
         WIN32_ERROR.ERROR_BUS_RESET,
@@ -307,6 +313,14 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
                 return false;
             }
 
+            // No cartridge is final too — neither waiting nor blocking mode will conjure one
+            //  (ConfirmNoMedia promotes a sense-confirmed NOT READY to ERROR_NO_MEDIA_IN_DRIVE)
+            if (LastErrorWin32 == WIN32_ERROR.ERROR_NO_MEDIA_IN_DRIVE)
+            {
+                LogErrorAsInfo("No media in drive");
+                return false;
+            }
+
             // Other error — fall back to blocking mode with retry
             LogErrorAsWarning("Failed to load media using polled mode, falling back to blocking");
 
@@ -320,7 +334,11 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
         m_capacityQuirkDrive = false; // reset capacity quirk on media change
         m_anchoredCapacity = -1L; // reset anchored capacity on media change
 
-        RefreshMediaParams();
+        // With media in, the drive answers mode-page queries definitively — learn (and log) the PEW
+        //  capability once per handle. Cached; no consumer yet (Design-Pew §6.2)
+        if (RefreshMediaParams())
+            ProbeProgrammableEarlyWarningSupport();
+
         m_logger.LogTrace("{Prefix}: Media loaded", LogPrefix);
         return true;
     }
@@ -791,8 +809,16 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
 
     #region *** Tapemark Operations ***
 
-    public override bool WriteFilemarks(uint count, out bool ew)
+    public override bool WriteFilemarks(uint count, out bool pew, out bool ew)
+        => WriteTapemarks(TAPEMARK_TYPE.TAPE_FILEMARKS, count, out pew, out ew);
+
+    public override bool WriteSetmarks(uint count, out bool pew, out bool ew)
+        => WriteTapemarks(TAPEMARK_TYPE.TAPE_SETMARKS, count, out pew, out ew);
+
+    /// <summary>Common body of <see cref="WriteFilemarks"/> / <see cref="WriteSetmarks"/>.</summary>
+    private bool WriteTapemarks(TAPEMARK_TYPE type, uint count, out bool pew, out bool ew)
     {
+        pew = false;
         ew = false;
         if (!HasMedia)
         {
@@ -800,44 +826,22 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
             return false;
         }
 
-        // Notice ewLocal is an ordinary local the Op(...) closure captures and passes
-        //  as `out` to InvokeWriteTapemark. Read it back after the pipeline runs.
-        bool ewLocal = false;
-        Op(() => InvokeWriteTapemark(TAPEMARK_TYPE.TAPE_FILEMARKS, count, out ewLocal))
+        // Notice pewLocal/ewLocal are ordinary locals the Op(...) closure captures and passes
+        //  as `out` to InvokeWriteTapemark. Read them back after the pipeline runs.
+        bool pewLocal = false, ewLocal = false;
+        Op(() => InvokeWriteTapemark(type, count, out pewLocal, out ewLocal))
             .WithRetry().WithPoll().Run();
 
-        ew = ewLocal && m_reportEw; // gate exactly like Write(): surface EW only when the caller asked
-
-        if (WentOK)
-            m_logger.LogTrace("{Prefix}: Wrote {Count} filemark(s){Ew}",
-                LogPrefix, count, ew ? " — early warning" : "");
-        else
-            LogErrorAsDebug("Failed to write filemarks");
-        return WentOK;
-    }
-
-    public override bool WriteSetmarks(uint count, out bool ew)
-    {
-        ew = false;
-        if (!HasMedia)
-        {
-            SetError(WIN32_ERROR.ERROR_NO_MEDIA_IN_DRIVE);
-            return false;
-        }
-
-        // Notice ewLocal is an ordinary local the Op(...) closure captures and passes
-        //  as `out` to InvokeWriteTapemark. Read it back after the pipeline runs.
-        bool ewLocal = false;
-        Op(() => InvokeWriteTapemark(TAPEMARK_TYPE.TAPE_SETMARKS, count, out ewLocal))
-            .WithRetry().WithPoll().Run();
-
+        // Gate exactly like Write(): surface EW / PEW only when the caller asked
+        pew = pewLocal && m_reportEw;
         ew = ewLocal && m_reportEw;
 
+        string mark = type == TAPEMARK_TYPE.TAPE_SETMARKS ? "setmark" : "filemark";
         if (WentOK)
-            m_logger.LogTrace("{Prefix}: Wrote {Count} setmark(s){Ew}",
-                LogPrefix, count, ew ? " — early warning" : "");
+            m_logger.LogTrace("{Prefix}: Wrote {Count} {Mark}(s){Pew}{Ew}",
+                LogPrefix, count, mark, pew ? " — programmable early warning" : "", ew ? " — early warning" : "");
         else
-            LogErrorAsDebug("Failed to write setmarks");
+            LogErrorAsDebug($"Failed to write {mark}s");
         return WentOK;
     }
 
@@ -919,7 +923,8 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
         {
             result = func();
 
-            if (!result && c_retryableErrors.Contains(LastErrorWin32))
+            // NOT READY is retryable only while a cartridge may still become ready — an empty drive won't
+            if (!result && c_retryableErrors.Contains(LastErrorWin32) && !ConfirmNoMedia())
             {
                 retryCount++;
                 m_logger.LogWarning("Retrying upon error: 0x{Error:X8} >{ErrorMessage}<; retry count: {Count}",
@@ -952,6 +957,7 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         int delayMs = -1; // -1 = first iteration, no delay
+        long nextMediaCheckMs = 0L; // first waitable status is checked at once
 
         while (true)
         {
@@ -959,6 +965,15 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
 
             if (!c_waitableErrors.Contains(LastErrorWin32))
                 return WentOK; // Completed (NO_ERROR) or failed with a real error
+
+            // An empty drive reports the very same NOT READY as one becoming ready — ask the drive
+            //  (throttled) so we don't wait out the whole OperationTimeout for a cartridge that isn't there
+            if (sw.ElapsedMilliseconds >= nextMediaCheckMs)
+            {
+                if (ConfirmNoMedia())
+                    return false;
+                nextMediaCheckMs = sw.ElapsedMilliseconds + c_mediaPresenceCheckIntervalMs;
+            }
 
             if (OperationTimeout != Timeout.InfiniteTimeSpan && sw.Elapsed >= OperationTimeout)
             {
@@ -977,6 +992,23 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
         current < 0 ? 0               // first: yield (Sleep(0))
         : current == 0 ? 1            // then: 1ms
         : Math.Min(current * 4, c_maxPollDelayMs); // quadruple until cap
+
+    /// <summary>
+    /// Short-circuits the retry/poll loops for an empty drive: when the current error is a
+    /// "still in progress" one (<see cref="c_waitableErrors"/>) AND the drive's sense data confirms
+    /// no cartridge (<see cref="IsMediumNotPresent"/>), replaces it with the final
+    /// <c>ERROR_NO_MEDIA_IN_DRIVE</c> and answers <see langword="true"/>.
+    /// <para>Unlike a bus reset or a drive becoming ready, "no media" does not resolve by waiting.</para>
+    /// </summary>
+    private bool ConfirmNoMedia()
+    {
+        if (!c_waitableErrors.Contains(LastErrorWin32) || !IsMediumNotPresent())
+            return false;
+
+        SetError(WIN32_ERROR.ERROR_NO_MEDIA_IN_DRIVE);
+        m_logger.LogDebug("{Prefix}: Drive reports no medium present \u2014 not waiting any longer", LogPrefix);
+        return true;
+    }
 
     // === Immediate-or-Blocking Dispatch ===
 
@@ -1162,16 +1194,16 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
         return WentOK;
     }
 
-    /// <summary>Invokes WriteTapemark with automatic immediate-to-blocking fallback, surfacing any
-    ///  physical early warning the SCSI path reports (filemarks OR setmarks). EW is NOT an error — the
-    ///  mark was written.</summary>
-    private bool InvokeWriteTapemark(TAPEMARK_TYPE type, uint count, out bool ew)
+    /// <summary>Invokes WriteTapemark with automatic immediate-to-blocking fallback, surfacing the
+    ///  programmable and physical early warnings the SCSI path reports (filemarks OR setmarks) as two
+    ///  distinct flags. (P)EW is NOT an error — the mark was written.</summary>
+    private bool InvokeWriteTapemark(TAPEMARK_TYPE type, uint count, out bool pew, out bool ew)
     {
-        // ewInner is an ORDINARY local (not an out param) so the immediate/blocking closure below may
-        //  capture it and pass it as `out` to ScsiWriteTapemarksDirect. A lambda cannot capture an out
-        //  parameter directly, hence the local + copy-out after dispatch. On an immediate→blocking
-        //  fallback the closure runs twice; ewInner then reflects the last (accepted) invocation.
-        bool ewInner = false;
+        // pewInner/ewInner are ORDINARY locals (not out params) so the immediate/blocking closure below
+        //  may capture them and pass them as `out` to ScsiWriteTapemarksDirect. A lambda cannot capture an
+        //  out parameter directly, hence the locals + copy-out after dispatch. On an immediate→blocking
+        //  fallback the closure runs twice; the locals then reflect the last (accepted) invocation.
+        bool pewInner = false, ewInner = false;
 
         bool result = InvokeImmediateOrBlocking(type, m_blockingTapemarkOps, immediate =>
         {
@@ -1181,17 +1213,19 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
                 //  WriteTapemark false-EOM inside the EW zone AND surfaces physical EW. WSMK picks
                 //  setmarks vs filemarks.
                 ScsiWriteTapemarksDirect(setmarks: type == TAPEMARK_TYPE.TAPE_SETMARKS,
-                    (int)count, immediate, out ewInner);
+                    (int)count, immediate, out pewInner, out ewInner);
             }
             else
             {
                 // Non-SCSI fallback: the Win32 API can't distinguish EW from a real EOM here.
                 SetError(PInvoke.WriteTapemark(m_driveHandle, type, count, immediate));
+                pewInner = false;
                 ewInner = false;
             }
             return WentOK;
         });
 
+        pew = pewInner;
         ew = ewInner;
         return result;
     }

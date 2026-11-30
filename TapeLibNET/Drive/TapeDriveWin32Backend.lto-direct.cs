@@ -23,9 +23,11 @@ namespace TapeLibNET.Drive;
 /// <item><description>
 /// <b>Programmable Early Warning (PEW) during WRITE:</b> the data IS accepted, the command
 /// returns CHECK CONDITION (0x02), sense key = NO SENSE, ASC/ASCQ = <b>00h/07h</b>
-/// (PROGRAMMABLE-EARLY-WARNING DETECTED), and the EOM bit is <b>NOT</b> set. This is the
+/// (PROGRAMMABLE-EARLY-WARNING DETECTED), and per SSC-4/5 the EOM bit IS set (so the EOM bit
+/// alone cannot tell PEW from the built-in EW — only the ASC/ASCQ can). This is the
 /// earlier, host-configured trip point (see <see cref="SetProgrammableEarlyWarningSize"/>),
-/// distinct from — and closer to BOP than — the built-in EW below. LTO-5+ only.
+/// distinct from — and closer to BOP than — the built-in EW below. Requires PEWS support
+/// (LTO-5+, some firmware-updated LTO-4; probe, don't assume).
 /// </description></item>
 /// <item><description>
 /// <b>Built-in Early Warning during WRITE:</b> the data IS accepted, CHECK CONDITION (0x02),
@@ -88,14 +90,18 @@ public partial class TapeDriveWin32Backend
     // Sense keys of interest (fixed-format sense byte 2, low nibble)
     private const byte c_senseKeyNoSense = 0x00;
     private const byte c_senseKeyRecoveredError = 0x01;
+    private const byte c_senseKeyNotReady = 0x02;
     private const byte c_senseKeyVolumeOverflow = 0x0D;
 
     // ASC/ASCQ pairs (sense bytes 12/13)
     private const byte c_ascNoAdditionalSense = 0x00; // ASC 0x00
     private const byte c_ascqEndOfPartition = 0x02; // ASC/ASCQ 00/02 = EOM / END-OF-PARTITION
     private const byte c_ascqProgrammableEw = 0x07; // ASC/ASCQ 00/07 = PROGRAMMABLE-EARLY-WARNING DETECTED
+    private const byte c_ascMediumNotPresent = 0x3A; // ASC 3A = MEDIUM NOT PRESENT (ASCQ refines)
+    private const byte c_ascqMediumNotPresentTrayOpen = 0x02; // highest ASCQ meaning "truly absent" (00 / 01 tray closed / 02 tray open)
 
     // Opcodes
+    private const byte c_scsiOpTestUnitReady = 0x00;
     private const byte c_scsiOpWrite6 = 0x0A;
     private const byte c_scsiOpWriteFilemarks6 = 0x10;
 
@@ -174,8 +180,9 @@ public partial class TapeDriveWin32Backend
 
         /// <summary>
         /// Programmable Early Warning: drive reports the configured PEW trip point via
-        /// ASC/ASCQ 00/07, sense key NO SENSE. Distinct from the built-in EW below and
-        /// closer to BOP. LTO-5+ only. (ASC/ASCQ 00/07 is unique to PEW, so we key on it.)
+        /// ASC/ASCQ 00/07, sense key NO SENSE. The EOM bit is set (SSC-4/5) just as for the
+        /// built-in EW below, so ASC/ASCQ 00/07 — unique to PEW — is the key we discriminate on.
+        /// Closer to BOP than EW. Requires PEWS support (LTO-5+, some firmware-updated LTO-4).
         /// </summary>
         public bool IsProgrammableEarlyWarning =>
             IsCheckCondition &&
@@ -299,6 +306,69 @@ public partial class TapeDriveWin32Backend
 
             return outcome;
         }
+    }
+
+    #endregion
+
+    #region *** SPTD Medium Presence: TEST UNIT READY ***
+
+    // TEST UNIT READY completes instantly (no motion), so a short timeout suffices.
+    private const uint c_testUnitReadyTimeoutSec = 10;
+
+    /// <summary>
+    /// <see langword="true"/> when the sense data means "no cartridge in the drive": NOT READY with
+    /// ASC 3A and ASCQ 00 (not present), 01 (tray closed) or 02 (tray open).
+    /// <para>
+    /// ASCQ 03 (LOADABLE) and 04 (AUXILIARY MEMORY ACCESSIBLE) are deliberately excluded: they can
+    /// describe a cartridge sitting unthreaded in the drive, which a LOAD may still pull in.
+    /// </para>
+    /// </summary>
+    internal static bool IsMediumNotPresentSense(byte senseKey, byte asc, byte ascq) =>
+        senseKey == c_senseKeyNotReady && asc == c_ascMediumNotPresent &&
+        ascq <= c_ascqMediumNotPresentTrayOpen;
+
+    /// <summary>
+    /// Asks the drive directly (SCSI <c>TEST UNIT READY</c> via SPTD) whether a cartridge is present.
+    /// <para>
+    /// Windows folds "medium not present" (sense 02/3A) into <c>ERROR_NOT_READY</c> — the same code
+    /// as "becoming ready" — so the Win32 error alone cannot tell a load in progress from an empty
+    /// drive. The sense data can.
+    /// </para>
+    /// <para>
+    /// Answers <see langword="true"/> ONLY on a definitive "medium not present" sense; every other
+    /// outcome (GOOD, becoming ready, unit attention, transport failure, non-SCSI driver) answers
+    /// <see langword="false"/> = "not known to be absent", so callers keep their former behavior.
+    /// The backend error state is preserved.
+    /// </para>
+    /// </summary>
+    private bool IsMediumNotPresent()
+    {
+        if (m_driveHandle.IsInvalid || m_driveHandle.IsClosed)
+            return false;
+
+        WIN32_ERROR savedError = OwnErrorWin32;
+        string savedMessage = OwnErrorMessage;
+
+        Span<byte> cdb = stackalloc byte[6]; // TEST UNIT READY: opcode 0x00, all other bytes zero
+        cdb[0] = c_scsiOpTestUnitReady;
+        ScsiDirectOutcome outcome = SendScsiCommandDirect(cdb, Span<byte>.Empty, dataIn: false,
+            c_testUnitReadyTimeoutSec);
+
+        // SendScsiCommandDirect sets the error state on a transport failure — restore the caller's
+        if (savedError == WIN32_ERROR.NO_ERROR)
+            ResetError();
+        else
+            SetError(savedError, savedMessage);
+
+        bool notPresent = outcome.IsCheckCondition && outcome.SenseValid &&
+            IsMediumNotPresentSense(outcome.SenseKey, outcome.Asc, outcome.Ascq);
+
+        m_logger.LogTrace("{Prefix}: TEST UNIT READY: transport {Transport}, status 0x{Status:X2}, " +
+            "key=0x{Key:X2} ASC=0x{Asc:X2} ASCQ=0x{Ascq:X2} \u2192 medium {Presence}",
+            LogPrefix, outcome.TransportOk ? "ok" : "failed", outcome.ScsiStatus,
+            outcome.SenseKey, outcome.Asc, outcome.Ascq, notPresent ? "NOT present" : "not known absent");
+
+        return notPresent;
     }
 
     #endregion
@@ -464,7 +534,8 @@ public partial class TapeDriveWin32Backend
             if (acceptedInChunk > thisCount) acceptedInChunk = thisCount;
 
             // Programmable Early Warning: earlier, host-configured trip point. Data accepted;
-            //  EOM bit NOT set. Check this BEFORE the built-in EW so the two stay distinct.
+            //  EOM bit set as for EW, so the ASC/ASCQ 00/07 is the only discriminator. Check this
+            //  BEFORE the built-in EW so the two stay distinct.
             if (r.IsProgrammableEarlyWarning)
             {
                 totalWritten += acceptedInChunk;
@@ -700,9 +771,15 @@ public partial class TapeDriveWin32Backend
     /// When <see langword="true"/>, sets the IMMED bit and returns as soon as the command is accepted
     /// (caller must poll). When <see langword="false"/> (default), waits for physical completion.
     /// </param>
-    /// <param name="earlyWarning">Set to <see langword="true"/> if the drive reported (any) Early Warning.</param>
-    internal bool ScsiWriteTapemarksDirect(bool setmarks, int count, bool immediate, out bool earlyWarning)
+    /// <param name="programmableEarlyWarning">Set to <see langword="true"/> if the drive reported the
+    ///  Programmable Early Warning (ASC/ASCQ 00/07).</param>
+    /// <param name="earlyWarning">Set to <see langword="true"/> if the drive reported the built-in
+    ///  (physical) Early Warning. Never set for a PEW — the two are reported separately, exactly like
+    ///  <see cref="ScsiWriteDirect"/>, so a PEW cannot be mistaken for the physical EW landmark.</param>
+    internal bool ScsiWriteTapemarksDirect(bool setmarks, int count, bool immediate,
+        out bool programmableEarlyWarning, out bool earlyWarning)
     {
+        programmableEarlyWarning = false;
         earlyWarning = false;
 
 #pragma warning disable IDE0302 // Simplify collection initialization -- for explicity
@@ -729,10 +806,23 @@ public partial class TapeDriveWin32Backend
             return true;
         }
 
-        if (r.IsProgrammableEarlyWarning || r.IsEarlyWarning)
+        // Check PEW BEFORE the built-in EW so the two stay distinct (IsEarlyWarning already excludes
+        //  00/07, but the order documents the intent)
+        if (r.IsProgrammableEarlyWarning)
+        {
+            programmableEarlyWarning = true;
+            ResetError(); // PEW isn't an error — the mark(s) were written
+
+            if (m_traceOnce.ThisLine().TryEnter())
+                m_logger.LogInformation("{Prefix}: PROGRAMMABLE EARLY WARNING while writing {Mark}s",
+                    LogPrefix, setmarks ? "setmark" : "filemark");
+            return true;
+        }
+
+        if (r.IsEarlyWarning)
         {
             earlyWarning = true;
-            ResetError(); // PEW / EW aren't an error — the mark(s) were written
+            ResetError(); // EW isn't an error — the mark(s) were written
 
             if (m_traceOnce.ThisLine().TryEnter())
                 m_logger.LogInformation("{Prefix}: EARLY WARNING while writing {Mark}s",

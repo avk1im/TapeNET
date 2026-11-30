@@ -364,6 +364,7 @@ message WriteMarksResponse {
   bool         ew    = 1;   // physical early warning reported while writing the mark(s)
   ErrorInfo    error = 2;
   BackendState state = 3;
+  bool         pew   = 4;   // programmable early warning reported while writing the mark(s)
 }
 
 // ============================================================================

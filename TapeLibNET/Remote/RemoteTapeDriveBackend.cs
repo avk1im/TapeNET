@@ -763,20 +763,22 @@ public class RemoteTapeDriveBackend : TapeDriveBackend
 
     #region *** Tapemarks ***
 
-    public override bool WriteFilemarks(uint count, out bool ew)
+    public override bool WriteFilemarks(uint count, out bool pew, out bool ew)
     {
         var response = _client.WriteFilemarks(new WriteMarksRequest { Count = count }, WithSession());
         SyncState(response.State);
         SyncError(response.Error);
+        pew = response.Pew;
         ew = response.Ew;
         return WentOK;   // error already synced; success iff no error (mirrors data-op convention)
     }
 
-    public override bool WriteSetmarks(uint count, out bool ew)
+    public override bool WriteSetmarks(uint count, out bool pew, out bool ew)
     {
         var response = _client.WriteSetmarks(new WriteMarksRequest { Count = count }, WithSession());
         SyncState(response.State);
         SyncError(response.Error);
+        pew = response.Pew;
         ew = response.Ew;
         return WentOK;
     }

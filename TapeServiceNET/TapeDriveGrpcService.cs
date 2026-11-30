@@ -448,9 +448,10 @@ public class TapeDriveGrpcService(TapeDriveSessionRegistry registry, ILogger<Tap
     public override Task<WriteMarksResponse> WriteFilemarks(WriteMarksRequest request, ServerCallContext context)
     {
         using var scope = GetScope(context); var b = scope.Backend;
-        bool ok = b.WriteFilemarks(request.Count, out bool ew);
+        bool ok = b.WriteFilemarks(request.Count, out bool pew, out bool ew);
         return Task.FromResult(new WriteMarksResponse
         {
+            Pew = pew,
             Ew = ew,
             Error = CaptureError(b),
             State = CaptureState(b),
@@ -460,9 +461,10 @@ public class TapeDriveGrpcService(TapeDriveSessionRegistry registry, ILogger<Tap
     public override Task<WriteMarksResponse> WriteSetmarks(WriteMarksRequest request, ServerCallContext context)
     {
         using var scope = GetScope(context); var b = scope.Backend;
-        bool ok = b.WriteSetmarks(request.Count, out bool ew);
+        bool ok = b.WriteSetmarks(request.Count, out bool pew, out bool ew);
         return Task.FromResult(new WriteMarksResponse
         {
+            Pew = pew,
             Ew = ew,
             Error = CaptureError(b),
             State = CaptureState(b),

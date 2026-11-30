@@ -108,6 +108,7 @@ public partial class TapeDriveWin32Backend
 
         m_ltoCapacitySupported = null;
         m_ltoCapacityUnit = 0L;
+        m_pewsSupported = null;
 
         // Re-arm all one-shot write-run reports for the next open/session.
         m_traceOnce.ResetAll();
@@ -754,7 +755,9 @@ public partial class TapeDriveWin32Backend
     //
     //  Programmable Early Warning (PEW) size get/set via SCSI MODE SENSE(10) /
     //  MODE SELECT(10) on the Device Configuration Extension mode page
-    //  (page code 0x10, subpage 0x01). LTO-5+ / TS11xx only.
+    //  (page code 0x10, subpage 0x01). LTO-5+ / TS11xx, and some LTO-4 with
+    //  updated firmware: PROBE support (ProbeProgrammableEarlyWarningSupport),
+    //  never infer it from the generation.
     //
     //  They use the buffered SendScsiCommand (SPTI) path — small metadata
     //  transfers, no payload, no page-alignment concerns — exactly like
@@ -764,9 +767,10 @@ public partial class TapeDriveWin32Backend
     //  the PEWS field, and MODE SELECT it back. This avoids hand-constructing
     //  the whole page and getting sibling fields wrong.
     //
-    //  >>> VERIFY THE PEWS OFFSET (c_pewsOffsetInPage) against your drive's SCSI
-    //  >>> reference before trusting a SET. Both methods log the full page as hex
-    //  >>> at Debug level so you can confirm it empirically during bring-up.
+    //  PEWS offset (page bytes 6-7) is confirmed by SSC-4/5 and the IBM LTO SCSI
+    //  Reference. The UNIT (10^6 vs 2^20 bytes per unit) is NOT yet verified on
+    //  hardware (Design-Pew H-tests); both methods log the full page as hex at
+    //  Debug level so it can be confirmed empirically.
     // =============================================================================
 
     // SCSI opcodes
@@ -781,18 +785,63 @@ public partial class TapeDriveWin32Backend
     //  block descriptor, so the mode page begins at a fixed offset of 8.
     private const int c_modeHeader10Length = 8;
 
-    // PEWS field location WITHIN the Device Configuration Extension page.
-    //  >>> VERIFY against your drive's SCSI reference. Best recollection:
-    //  >>> a 2-byte, big-endian value in MEGABYTES at page bytes 6-7.
+    // PEWS field location WITHIN the Device Configuration Extension page: a 2-byte,
+    //  big-endian value at page bytes 6-7 (SSC-4/5 §8.3.8; confirmed).
     private const int c_pewsOffsetInPage = 6;
 
-    // PEWS is a 16-bit field expressed in megabytes.
-    private const uint c_pewsBytesPerUnit = 1024u * 1024u; // 1 MB
-    private const uint c_pewsMaxUnits = 0xFFFFu;        // 2-byte field ceiling
+    // PEWS is a 16-bit field expressed in megabytes. SSC says 10^6 bytes; we assume
+    //  2^20 (the larger, hence conservative for a reserve) until verified on hardware.
+    private const long c_pewsBytesPerUnit = 1024L * 1024L; // 1 MB
+    private const long c_pewsMaxUnits = 0xFFFFL;           // 2-byte field ceiling
+
+    // MODE SENSE page control (CDB byte 2, bits 7-6)
+    private const byte c_modeSensePcCurrent = 0x00;     // PC=00b: current values
+    private const byte c_modeSensePcChangeable = 0x40;  // PC=01b: changeable-bits mask
 
     // Generous allocation for header + Device Configuration Extension page.
     //  Page length is typically 0x1C (28) -> total page 32 bytes; header 8 bytes.
     private const int c_modeSenseAllocLen = 64;
+
+    /// <summary>
+    /// Whether the drive supports Programmable Early Warning, PROBED rather than inferred from the LTO
+    /// generation (some firmware-updated LTO-4 drives support it; a non-IBM LTO-5+ might not): issues
+    /// <c>MODE SENSE(10)</c> with PC=01b (changeable values) for the Device Configuration Extension page
+    /// and reports whether any bit of the PEWS field is changeable. Probed once per open handle and
+    /// cached (reset in <see cref="LtoClose"/>); probed by <see cref="LoadMedia"/> so the capability is
+    /// logged on every mount.
+    /// <para>An unsupported page is not an error: the probe resets the error state when answering
+    /// <see langword="false"/>. A failed query WITHOUT media is not cached — a drive that is not ready
+    /// may reject the MODE SENSE regardless of PEW support.</para>
+    /// </summary>
+    internal bool ProbeProgrammableEarlyWarningSupport()
+    {
+        if (m_pewsSupported is bool known)
+            return known;
+
+        if (!IsLto) // SCSI pass-through unavailable ⇒ no way to program or observe PEW
+            return (m_pewsSupported = false).Value;
+
+        bool supported = false;
+        Span<byte> mask = stackalloc byte[c_modeSenseAllocLen];
+        bool answered = ModeSenseDeviceConfigExt(mask, out int pageOffset, out int pageTotalLen, c_modeSensePcChangeable);
+        if (answered)
+        {
+            int pewsAt = pageOffset + c_pewsOffsetInPage;
+            supported = pewsAt + 1 < pageOffset + pageTotalLen
+                && (mask[pewsAt] | mask[pewsAt + 1]) != 0;
+        }
+        ResetError(); // "page unsupported" merely means "no PEW"
+
+        if (!answered && !HasMedia)
+        {
+            m_logger.LogTrace("{Prefix}: Programmable early warning support undetermined (no media)", LogPrefix);
+            return false;
+        }
+
+        m_logger.LogInformation("{Prefix}: Programmable early warning {Status} (LTO generation {Gen})",
+            LogPrefix, supported ? "supported" : "not supported", m_ltoGeneration);
+        return (m_pewsSupported = supported).Value;
+    }
 
     /// <summary>
     /// Queries the Programmable Early Warning Size (PEWS) from the Device
@@ -810,9 +859,9 @@ public partial class TapeDriveWin32Backend
     /// <param name="sizeBytes">
     /// Receives the PEWS in BYTES (PEWS_field_megabytes × 1 MB). Zero if unset.
     /// </param>
-    internal bool GetProgrammableEarlyWarningSize(out uint sizeBytes)
+    internal bool GetProgrammableEarlyWarningSize(out long sizeBytes)
     {
-        sizeBytes = 0;
+        sizeBytes = 0L;
 
         Span<byte> page = stackalloc byte[c_modeSenseAllocLen];
         if (!ModeSenseDeviceConfigExt(page, out int pageOffset, out int pageTotalLen))
@@ -831,7 +880,7 @@ public partial class TapeDriveWin32Backend
             return false;
         }
 
-        uint pewsUnits = ((uint)page[pewsAt] << 8) | page[pewsAt + 1];
+        long pewsUnits = ((long)page[pewsAt] << 8) | page[pewsAt + 1];
         sizeBytes = pewsUnits * c_pewsBytesPerUnit;
 
         m_logger.LogTrace("{Prefix}: PEWS = {Units} MB ({Bytes} bytes)",
@@ -842,7 +891,8 @@ public partial class TapeDriveWin32Backend
     /// <summary>
     /// Sets the Programmable Early Warning Size (PEWS) on the Device Configuration
     /// Extension mode page (0x10/0x01) via a <c>MODE SENSE(10)</c> →
-    /// <c>MODE SELECT(10)</c> read-modify-write. LTO-5+ only.
+    /// <c>MODE SELECT(10)</c> read-modify-write. Requires PEW support
+    /// (<see cref="ProbeProgrammableEarlyWarningSupport"/>).
     /// <para>
     /// <paramref name="sizeBytes"/> is rounded UP to whole megabytes (the PEWS field
     /// granularity) and clamped to the 16-bit field ceiling (~64 GB). A value of 0
@@ -853,19 +903,21 @@ public partial class TapeDriveWin32Backend
     /// </para>
     /// </summary>
     /// <param name="sizeBytes">Desired PEWS in bytes (0 = disable).</param>
-    internal bool SetProgrammableEarlyWarningSize(uint sizeBytes)
+    internal bool SetProgrammableEarlyWarningSize(long sizeBytes)
     {
-        if (!IsLto5Plus)
+        if (!ProbeProgrammableEarlyWarningSupport())
         {
             SetError(WIN32_ERROR.ERROR_NOT_SUPPORTED);
             m_logger.LogInformation(
-                "{Prefix}: PEWS set skipped — Programmable Early Warning is LTO-5+ only (detected generation {Gen})",
+                "{Prefix}: PEWS set skipped — drive does not support Programmable Early Warning (LTO generation {Gen})",
                 LogPrefix, m_ltoGeneration);
             return false;
         }
+        if (sizeBytes < 0L)
+            sizeBytes = 0L;
 
         // Convert bytes -> megabytes (round up), clamp to 16-bit field.
-        uint pewsUnits = (uint)((sizeBytes + c_pewsBytesPerUnit - 1) / c_pewsBytesPerUnit);
+        long pewsUnits = (sizeBytes + c_pewsBytesPerUnit - 1L) / c_pewsBytesPerUnit;
         if (pewsUnits > c_pewsMaxUnits)
         {
             m_logger.LogWarning("{Prefix}: PEWS {Units} MB exceeds field max — clamping to {Max} MB",
@@ -938,13 +990,16 @@ public partial class TapeDriveWin32Backend
 
     /// <summary>
     /// Issues <c>MODE SENSE(10)</c> for the Device Configuration Extension page
-    /// (0x10/0x01) with DBD=1 (no block descriptor) and current values (PC=00b),
+    /// (0x10/0x01) with DBD=1 (no block descriptor) and the requested page control
+    /// (default PC=00b, current values; PC=01b returns the changeable-bits mask),
     /// then locates the page within the returned buffer and validates it.
     /// </summary>
     /// <param name="buffer">Caller buffer that receives header + page.</param>
     /// <param name="pageOffset">Byte offset of the mode page within <paramref name="buffer"/>.</param>
     /// <param name="pageTotalLen">Total length of the mode page in bytes (incl. page header).</param>
-    private bool ModeSenseDeviceConfigExt(Span<byte> buffer, out int pageOffset, out int pageTotalLen)
+    /// <param name="pageControl">PC bits, pre-shifted into CDB byte 2 bits 7-6.</param>
+    private bool ModeSenseDeviceConfigExt(Span<byte> buffer, out int pageOffset, out int pageTotalLen,
+        byte pageControl = c_modeSensePcCurrent)
     {
         pageOffset = 0;
         pageTotalLen = 0;
@@ -952,7 +1007,7 @@ public partial class TapeDriveWin32Backend
         Span<byte> cdb = stackalloc byte[10];
         cdb[0] = c_scsiOpModeSense10;
         cdb[1] = 0x08;                            // DBD=1 (bit 3) — no block descriptor
-        cdb[2] = c_modePageDeviceConfigExt;       // PC=00b (current) | PAGE CODE 0x10
+        cdb[2] = (byte)(pageControl | c_modePageDeviceConfigExt); // PC | PAGE CODE 0x10
         cdb[3] = c_modeSubpageDeviceConfigExt;    // SUBPAGE CODE 0x01
         // bytes 4-6 reserved
         cdb[7] = (byte)((buffer.Length >> 8) & 0xFF); // ALLOCATION LENGTH (BE)

@@ -24,7 +24,7 @@ public class CalibrationAndLogicalEwTests
     /// Builds a fully-open <see cref="TapeDrive"/> over a memory-backed virtual cartridge with the given
     /// (optional) EW emulation profile already applied to the loaded medium.
     /// </summary>
-    private static (TapeDrive Drive, VirtualTapeDriveBackend Backend) CreateDrive(
+    internal static (TapeDrive Drive, VirtualTapeDriveBackend Backend) CreateDrive(
         VirtualTapeEwProfile? profile, long capacity = Capacity)
     {
         var backend = VirtualTapeDriveBackend.CreateMemoryBacked(
@@ -43,7 +43,7 @@ public class CalibrationAndLogicalEwTests
         return (drive, backend);
     }
 
-    private static byte[] IncompressibleBlock(int size, int seed)
+    internal static byte[] IncompressibleBlock(int size, int seed)
     {
         var buffer = new byte[size];
         new Random(seed).NextBytes(buffer);

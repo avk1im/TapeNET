@@ -76,7 +76,7 @@ public sealed class VirtualMarkSupportTests : IDisposable
             Assert.False(backend.SupportsSeqFilemarks);
 
             // The first write fixes the layout to the profile it was written under.
-            Assert.True(backend.WriteFilemarks(1, out _));
+            Assert.True(backend.WriteFilemarks(1, out _, out _));
             Assert.True(backend.IsMarkProfileRecorded);
         }
 

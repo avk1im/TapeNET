@@ -19,7 +19,7 @@ namespace TapeLibNET.Drive;
 /// <para>Lifecycle: <see cref="ReopenDrive"/> → <see cref="ReloadMedia"/> → <see cref="PrepareMedia"/> → I/O → <see cref="Dispose"/>.</para>
 /// </summary>
 public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
-    : ErrorManageableBase(loggerFactory.CreateLogger<TapeDrive>()), IDisposable
+    : ErrorManageableBase(loggerFactory.CreateLogger<TapeDrive>()), IDisposable, IEarlyWarningHost
 {
     #region *** Private Fields ***
 
@@ -42,36 +42,15 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
     // Cached block size to accelerate BlockSize access; updated by EnsureMediaParams() and SetBlockSize()
     private uint m_cachedBlockSize = 0U;
 
-    // Desired LOGICAL early-warning reserve, in bytes before EOM (0 = none). Preserved across
-    //  media reload (a session preference like block size); cleared only in CloseDrive.
-    private long m_desiredEarlyWarning = 0L;
-
-    // A reserve raise requested for the running set (Design-TocReserve TR-2..TR-4): written by any thread
-    //  (RaiseEarlyWarning), consumed by the writing thread at the start of WriteDirect. -1 = none pending.
-    private long m_pendingEarlyWarning = -1L;
-
-    // Logical early-warning runtime state, mapped from the backend's physical EW/PEW + calibration.
-    private bool m_physicalEwSeen = false;          // backend reported built-in EW this pass
-    private long m_ewAnchorBlock = -1L;             // drive logical block where physical EW first fired
-    private long m_ewZoneEntryBlock = -1L;          // immovable LBA where physical EW first fired (membership test)
-    private long m_bytesAfterPhysicalEwCarry = 0L;  // bytes-after-EW frozen across block-size changes
-    private long m_bytesSinceRemainingPoll = 0L;    // paces the ReportedRemaining poll (approx ok)
-    // Writable headroom (estimate minus reserve) observed at the last poll. Paces the NEXT poll so the
-    //  sampling rate tracks how little is actually left. long.MaxValue = not yet polled (first write
-    //  after a reserve is set polls immediately to establish a real value).
-    private long m_writableHeadroomAtLastPoll = long.MaxValue;
+    // The logical early-warning engine (Design-Pew §7): reserve, latch, landmarks, strategy. Created on first use,
+    //  since it calls back into this drive (IEarlyWarningHost) — see EwTracker.
+    private EarlyWarningTracker? m_ewTracker = null;
 
     // Calibrations loaded by the app (typically one per capacity bucket / media type). TapeDrive
     //  auto-selects the matching one into m_calibration. Not owned/persisted here.
     private readonly List<ITapeCalibration> m_calibrations = [];
     private ITapeCalibration? m_calibration = null;
     private bool m_isCalibrationMatched = false;
-
-    // Effective EW mechanism selected by SetEarlyWarning (best available; see SelectEarlyWarningMechanism).
-    private EarlyWarningMechanism m_ewMechanism = EarlyWarningMechanism.None;
-    // A-priori (blind-guess) calibration synthesized from Capacity when no measured calibration matches,
-    //  so a requested reserve is ALWAYS honored. Null when a real calibration is used or no reserve is set.
-    private ITapeCalibration? m_aprioriCalibration = null;
 
     // Disposing
     private bool m_disposed = false;
@@ -81,31 +60,6 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
     #region *** Private Constants ***
 
     private const int c_gapFileLength = 64;
-
-    // Upper bound for the (device-querying) ReportedRemaining poll used by the pre-physical-EW logical
-    //  EW check. The effective interval is scaled down from this ceiling to a fraction of the WRITABLE
-    //  headroom still ahead of the reserve (see RemainingPollInterval), so the check also works on
-    //  drives WITHOUT a physical EW and on media whose headroom is smaller than the ceiling -- there
-    //  the curve poll is the ONLY way logical EW can fire.
-    private const long c_ewRemainingPollIntervalMax = 64L * 1024 * 1024; // 64 MB
-
-    // The poll must be fine-grained relative to the headroom it is watching shrink -- NOT relative to
-    //  the reserve, which may be arbitrarily large compared to what is actually left (e.g. a 32 MiB TOC
-    //  reserve on a 36 MiB cartridge leaves ~2 MiB of headroom). Sampling every quarter of the headroom
-    //  bounds the overshoot to ~25% of it, at a cost of at most 4 queries per headroom-width of tape.
-    //  Floored at the block size so it can never degenerate to polling on every write.
-    //  Uses the headroom CACHED at the last poll, so this stays a pure arithmetic property: it is read
-    //  on every write and must never query the device itself.
-    private long RemainingPollInterval
-    {
-        get
-        {
-            // Guard the (pathological) case of a block size at/above the ceiling, which would
-            //  make min > max and throw in Math.Clamp.
-            long floor = Math.Clamp(Math.Max(1L, BlockSize), 1L, c_ewRemainingPollIntervalMax);
-            return Math.Clamp(Math.Max(0L, m_writableHeadroomAtLastPoll) / 4L, floor, c_ewRemainingPollIntervalMax);
-        }
-    }
 
     #endregion // *** Private Constants ***
 
@@ -323,32 +277,32 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
     /// to grow it during a set, <see cref="RaiseEarlyWarning(long)"/>. Cleared in <see cref="CloseDrive"/>.
     /// </summary>
     /// <remarks>Read from any thread: the writing thread updates it when it applies a raise.</remarks>
-    public long EarlyWarning => Volatile.Read(ref m_desiredEarlyWarning);
+    public long EarlyWarning => EwTracker.Reserve;
 
     /// <summary>How the logical <see cref="EarlyWarning"/> is currently realized (best available mechanism).</summary>
-    public EarlyWarningMechanism EarlyWarningMechanism => m_ewMechanism;
-
-    /// <summary>The calibration actually driving EW mapping / remaining estimation: the matching user
-    ///  calibration if any, else the synthesized a-priori baseline, else null.</summary>
-    private ITapeCalibration? EffectiveCalibration => m_calibration ?? m_aprioriCalibration;
+    public EarlyWarningMechanism EarlyWarningMechanism => EwTracker.Mechanism;
 
     /// <summary>
     /// A sticky flag set after <see cref="WriteDirect"/> sensed an early-warning crossing (data was written;
     /// wrap up and write the TOC) — as opposed to a hard end-of-media (reported as a hard error).
     /// <para>Reset in <see cref="UnloadMedia"/>, <see cref="CloseDrive"/>, or when <see cref="WriteDirect"/> returned no early warning.</para>
     /// </summary>
-    public bool IsEarlyWarning { get; private set; } = false;
+    public bool IsEarlyWarning => EwTracker.IsLatched;
 
-    /// <summary>Sticky flag set after <see cref="WriteDirect"/> sensed a Programmable-Early-Warning crossing
-    /// (if supported, e.g. on LTO-5+). Reset on unload/close, or when <see cref="WriteDirect"/> returned no programmable early warning.
-    /// <para>Marked <c>protected</c> since used internally to support logical implementation of <see cref="IsEarlyWarning"/></para>
+    /// <summary>Sticky flag set after a write sensed a Programmable-Early-Warning crossing (if supported:
+    /// LTO-5+, some firmware-updated LTO-4). The drive reports the crossing only ONCE, so the flag latches
+    /// until media (un)load, drive close, or a reposition before where it fired.
+    /// <para>Internal: supports the logical implementation of <see cref="IsEarlyWarning"/>.</para>
     /// </summary>
-    internal bool IsProgrammableEarlyWarning { get; private set; } = false;
+    internal bool IsProgrammableEarlyWarning => EwTracker.Pew.IsSeen;
 
     /// <summary>Sticky flag: the BACKEND's physical early warning has fired this pass (the landmark
     /// anchoring the precise tail estimate). Distinct from the logical <see cref="IsEarlyWarning"/>,
     /// which maps this plus the calibration onto the caller's requested reserve.</summary>
-    internal bool IsPhysicalEarlyWarningSeen => m_physicalEwSeen;
+    internal bool IsPhysicalEarlyWarningSeen => EwTracker.Ew.IsSeen;
+
+    /// <summary>The logical early-warning engine, created on first use (a field initializer cannot pass <c>this</c>).</summary>
+    private EarlyWarningTracker EwTracker => m_ewTracker ??= new(this, m_logger);
 
     /// <summary>Running count of bytes transferred via <see cref="WriteDirect"/>/<see cref="ReadDirect"/>. Reset by the stream manager.</summary>
     public long ByteCounter
@@ -441,7 +395,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         out bool tapemark, out bool ew, out bool eom, Func<int, long>? reserveForBlocks = null)
     {
         m_backend.CheckForRW(buffer, offset, count);
-        ApplyPendingEarlyWarning();     // Design-TocReserve TR-4: a raise takes effect here, on the writing thread
+        EwTracker.ApplyPending();       // Design-TocReserve TR-4: a raise takes effect here, on the writing thread
 
         int blocksToWrite = count / (int)BlockSize;
         int toWrite = blocksToWrite * (int)BlockSize;
@@ -453,7 +407,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
 
         // Plan the write against the reserve it will need (§4.3) — before the clamp, which then sees the grown reserve.
         bool planTrimmed = honorEwReserve && reserveForBlocks is not null
-            && PlanWriteAgainstTocReserve(ref toWrite, reserveForBlocks);
+            && EwTracker.PlanAgainstTocReserve(ref toWrite, reserveForBlocks);
 
         // Logical EW is evaluated AFTER the write, so on its own it can only ever report
         //  "you have already crossed the line". That is harmless while a single write is small
@@ -461,13 +415,13 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         //  consume the whole reserve -- and the room meant for the TOC -- in one go. Guard that
         //  case by clamping the write to what still fits ahead of the reserve. Never for the TOC
         //  area itself: the reserve is ITS room.
-        bool ewClamped = (honorEwReserve && ClampWriteToEarlyWarning(ref toWrite)) || planTrimmed;
+        bool ewClamped = (honorEwReserve && EwTracker.Clamp(ref toWrite)) || planTrimmed;
         if (toWrite == 0)
         {
             // Nothing fits ahead of the reserve: report EW without writing so the caller
             //  wraps up the set (the packer rolls back its uncommitted tail).
-            ew = m_desiredEarlyWarning > 0L;
-            IsEarlyWarning = true;
+            ew = EarlyWarning > 0L;
+            EwTracker.OnNothingFits();
             return 0;
         }
 
@@ -485,23 +439,14 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         if (written > 0)
             OnWritten();
 
-        // Track the physical early-warning landmark at the drive's AUTHORITATIVE block position.
-        //  PEW stays an internal detail (phase-2 anchor); EW anchor drives the precise tail estimate.
-        //  We ALWAYS track the physical EW/PEW landmark: cheap (anchor set once), and required by
-        //  EstimateActualRemaining()'s precise tail path even when NO logical reserve was requested
-        IsProgrammableEarlyWarning = pew;
-        CapturePhysicalEarlyWarning(physicalEw);
-
-        // Map physical EW/PEW + calibrated ReportedRemaining onto the caller's LOGICAL early warning.
-        //  With NO reserve requested this surfaces the drive's physical EW 1:1 (v1.0 behavior, and exactly
-        //  what a calibration run needs to capture the EW landmark). The costly ReportedRemaining poll lives
-        //  inside EvaluateLogicalEarlyWarning and is gated + throttled, so calling it per write is cheap.
+        // Map physical EW/PEW + calibrated ReportedRemaining onto the caller's LOGICAL early warning. The tracker
+        //  first captures the landmarks at the drive's AUTHORITATIVE block position — ALWAYS, even with no reserve
+        //  requested, since EstimateActualRemaining()'s precise tail path needs them. With NO reserve requested it
+        //  surfaces the drive's physical EW 1:1 (v1.0 behavior, and exactly what a calibration run needs to capture
+        //  the EW landmark). The costly ReportedRemaining poll is gated + throttled, so this is cheap per write.
         //  A trimmed or clamped write reports EW regardless: the caller must end the set there.
-        bool logicalEw = EvaluateLogicalEarlyWarning(written, physicalEw) || ewClamped;
-        if (logicalEw && !IsEarlyWarning)
-            m_logger.LogInformation("{Prefix}: WriteDirect crossed logical early-warning boundary", LogPrefix);
-        IsEarlyWarning = logicalEw;
-        ew = m_desiredEarlyWarning > 0L && logicalEw; // only report to caller if desired
+        bool logicalEw = EwTracker.OnDataWritten(written, pew, physicalEw, forced: ewClamped);
+        ew = EarlyWarning > 0L && logicalEw; // only report to caller if desired
 
         if (WentBad)
         {
@@ -574,66 +519,15 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
 
     #region *** Early Warning ***
 
+    // IEarlyWarningHost: the drive I/O the tracker needs. Explicit, so it stays off TapeDrive's public surface.
+    long IEarlyWarningHost.CurrentBlock => GetCurrentBlock();
+    uint IEarlyWarningHost.BlockSize => BlockSize;
+    long IEarlyWarningHost.Capacity => Capacity;
+    long IEarlyWarningHost.ReportedRemaining => GetReportedContentRemaining();
+    string IEarlyWarningHost.LogPrefix => LogPrefix;
+
     /// <summary>Resets per-session early-warning tracking. Called on (un)load and by the calibrator.</summary>
-    internal void ResetEarlyWarningRuntime()
-    {
-        IsEarlyWarning = false;
-        IsProgrammableEarlyWarning = false;
-        m_physicalEwSeen = false;
-        m_ewAnchorBlock = -1L;
-        m_ewZoneEntryBlock = -1L;
-        m_bytesAfterPhysicalEwCarry = 0L;
-        m_bytesSinceRemainingPoll = 0L;
-        m_writableHeadroomAtLastPoll = long.MaxValue;
-        Interlocked.Exchange(ref m_pendingEarlyWarning, -1L);  // a raise never outlives the medium or the run
-    }
-
-    private void CapturePhysicalEarlyWarning(bool physicalEw)
-    {
-        if (physicalEw && !m_physicalEwSeen)
-        {
-            m_physicalEwSeen = true;
-            m_ewAnchorBlock = GetCurrentBlock();
-            m_ewZoneEntryBlock = m_ewAnchorBlock; // ← the fixed zone start (m_ewAnchorBlock may later re-anchor; this does not)
-            m_bytesAfterPhysicalEwCarry = 0L;
-            m_logger.LogTrace("{Prefix}: Physical early warning at block {Block}", LogPrefix, m_ewAnchorBlock);
-        }
-    }
-
-    /// <summary>
-    /// Re-evaluates EW state after a tape REPOSITION, since early warning is a property of physical
-    /// position, not a permanent latch. The logical sticky is derived per-write, so it is always dropped
-    /// here — it re-fires on the next write if we are still in the tail (e.g. a file-write retry a few
-    /// blocks back), and correctly stays clear once the caller has repositioned out of the zone (e.g. a
-    /// rewind to overwrite earlier sets). The PHYSICAL anchor is kept unless we have moved before the
-    /// zone-entry landmark, because losing it would let a later re-detection re-anchor DEEPER and
-    /// over-estimate remaining. Only meaningful on the content partition.
-    /// </summary>
-    /// <param name="newBlock">The content-partition logical block the tape was repositioned to.</param>
-    private void ReevaluateEarlyWarningAfterReposition(long newBlock)
-    {
-        // Drop the derived logical sticky on ANY reposition; it is recomputed on the next write.
-        IsEarlyWarning = false;
-        IsProgrammableEarlyWarning = false;
-
-        // Physical zone membership: only when we have moved BEFORE where physical EW first fired do we
-        //  leave the zone and shed the anchor + accounting. A within-zone move (retry) keeps them, so
-        //  BytesAfterPhysicalEw() recomputes correctly from the new, earlier-but-still-in-zone position.
-        //  The zone-entry LBA is immovable across block-size changes, so this comparison is robust.
-        if (m_physicalEwSeen && m_ewZoneEntryBlock >= 0L && newBlock < m_ewZoneEntryBlock)
-        {
-            m_physicalEwSeen = false;
-            m_ewAnchorBlock = -1L;
-            m_ewZoneEntryBlock = -1L;
-            m_bytesAfterPhysicalEwCarry = 0L;
-
-            // Left the zone → reset the pre-EW curve-poll pacing to a clean state. (A within-zone move
-            //  deliberately KEEPS the cached headroom so ClampWriteToEarlyWarning stays armed for the
-            //  very next write, and keeps the poll counter high so that write re-polls immediately.)
-            m_bytesSinceRemainingPoll = 0L;
-            m_writableHeadroomAtLastPoll = long.MaxValue;
-        }
-    }
+    internal void ResetEarlyWarningRuntime() => EwTracker.Reset();
 
     /// <summary>
     /// Requests an early-warning reserve of <paramref name="bytesBeforeEom"/> bytes before EOM.
@@ -660,8 +554,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         if (bytesBeforeEom < 0L)
             bytesBeforeEom = 0L;
 
-        Interlocked.Exchange(ref m_pendingEarlyWarning, -1L);   // a raise belongs to the set it was made for
-        Volatile.Write(ref m_desiredEarlyWarning, bytesBeforeEom);
+        EwTracker.Arm(bytesBeforeEom);   // a raise belongs to the set it was made for
 
         // Ask the backend to surface its physical EW too (best-effort, non-binding): when present it
         //  feeds the precise calibrated-tail path and serves as a safety backstop. A backend without
@@ -675,7 +568,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         SelectEarlyWarningMechanism();
 
         m_logger.LogTrace("{Prefix}: Early warning set to {Req} bytes (mechanism {Mech})",
-            LogPrefix, bytesBeforeEom, m_ewMechanism);
+            LogPrefix, bytesBeforeEom, EarlyWarningMechanism);
         return bytesBeforeEom == 0L
             || EarlyWarningMechanism != EarlyWarningMechanism.None; // Failure is unlikely -- only happens when
                                                                     //  capacity is unknown and the backend has no physical EW
@@ -696,259 +589,42 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
     ///  reserve only grows, so the condition that latched it still holds.
     /// </para>
     /// </remarks>
-    public void RaiseEarlyWarning(long bytesBeforeEom)
-    {
-        long pending;
-        do
-        {
-            pending = Volatile.Read(ref m_pendingEarlyWarning);
-            if (bytesBeforeEom <= pending)
-                return;
-        }
-        while (Interlocked.CompareExchange(ref m_pendingEarlyWarning, bytesBeforeEom, pending) != pending);
-    }
-
-    /// <summary>
-    /// Applies a pending <see cref="RaiseEarlyWarning"/> — first thing in <see cref="WriteDirect"/>, on the writing thread.
-    /// </summary>
-    /// <remarks>
-    /// Invalidates the cached headroom rather than shifting it: the cache may be up to one poll interval stale, and a
-    ///  stale value less a large raise could still let the clamp skip a write that crosses the new reserve. Invalidated,
-    ///  the clamp takes one fresh estimate on this very write, and the throttled poll runs on it too.
-    /// </remarks>
-    private void ApplyPendingEarlyWarning()
-    {
-        if (Volatile.Read(ref m_pendingEarlyWarning) < 0L)
-            return;                                         // the common case: one read, nothing pending
-        long pending = Interlocked.Exchange(ref m_pendingEarlyWarning, -1L);
-        long desired = m_desiredEarlyWarning;               // written only here and by SetEarlyWarning
-        if (desired <= 0L || pending <= desired)
-            return;                                         // never arms a reserve; never lowers one (TR-2)
-
-        Volatile.Write(ref m_desiredEarlyWarning, pending);
-        m_writableHeadroomAtLastPoll = long.MaxValue;       // the clamp re-estimates on this write
-        m_bytesSinceRemainingPoll = long.MaxValue / 2;      // ...and so does the throttled pre-EW poll
-        m_logger.LogTrace("{Prefix}: Early-warning reserve raised from {Old} B to {New} B", LogPrefix, desired, pending);
-    }
+    public void RaiseEarlyWarning(long bytesBeforeEom) => EwTracker.Raise(bytesBeforeEom);
 
     /// <summary>
     /// Selects the best available logical-EW mechanism given the loaded calibration, backend
-    /// capabilities, and media capacity. Synthesizes an a-priori baseline when no measured calibration
-    /// matches, so a reserve is always enforceable as soon as one is requested via
-    /// <see cref="SetEarlyWarning"/>. Runs independently of whether a reserve has actually been
-    /// requested yet, so <c>EarlyWarningMechanism</c> (and the UI's "Estimation by") reflects a
-    /// matched/auto-loaded calibration immediately, not only once a reserve is later set.
+    /// capabilities, and media capacity (see <see cref="EarlyWarningStrategy.Select"/>). Synthesizes an
+    /// a-priori baseline when no measured calibration matches, so a reserve is always enforceable as soon
+    /// as one is requested via <see cref="SetEarlyWarning"/>. Runs independently of whether a reserve has
+    /// actually been requested yet, so <c>EarlyWarningMechanism</c> (and the UI's "Estimation by") reflects
+    /// a matched/auto-loaded calibration immediately, not only once a reserve is later set.
     /// </summary>
     private void SelectEarlyWarningMechanism()
     {
-        m_aprioriCalibration = null;
+        bool mediaLoaded = IsMediaLoaded;
+        var env = new EarlyWarningEnvironment(
+            IsMediaLoaded: mediaLoaded,
+            Measured: m_calibration,
+            BackendMechanism: m_backend.EarlyWarningMechanism,
+            LtoGeneration: LtoGeneration,
+            Capacity: mediaLoaded ? Capacity : 0L,
+            ReportsExactRemaining: m_backend.ReportsExactRemaining,
+            ProfileKey: DriveProfileKey);
 
-        if (!IsMediaLoaded)
-        {
-            m_ewMechanism = EarlyWarningMechanism.None;
-            return;
-        }
-
-        // Best: a matching, measured calibration.
-        if (m_calibration is not null)
-        {
-            m_ewMechanism = EarlyWarningMechanism.Calibrated;
-            return;
-        }
-
-        EarlyWarningMechanism backendMech = m_backend.EarlyWarningMechanism;
-        bool backendHasEw = backendMech is EarlyWarningMechanism.ProgrammableEarlyWarning
-                                         or EarlyWarningMechanism.HardwareEarlyWarning;
-
-        // A pre-LTO / LTO-1..3 physical EW fires far too late to be the real mechanism — the a-priori curve is.
-        bool ewIsUseful = backendHasEw && LtoGeneration >= 4;
-        long capacity = Capacity;
-        if (capacity > 0L)
-        {
-            if (m_backend.ReportsExactRemaining)
-            {
-                // Honest backend (un-emulated virtual): identity calibration — no margin, so the reserve
-                // fires exactly at TOC size and "space remaining" is the truth. This is what lets the
-                // multivolume tests tune to exact capacities, immune to a-priori constant changes.
-                m_aprioriCalibration = TapeCalibration.Ideal(DriveProfileKey, capacity);
-                m_ewMechanism = EarlyWarningMechanism.Uncalibrated; // FIXME: Consider introducing EarlyWarningMechanism.Exact
-            }
-            else
-            {
-                // Synthesize an a-priori baseline so the reserve is honored even with no measured data.
-                //  A backend physical EW, when present, opportunistically sharpens the tail estimate —
-                //  hence the higher (Hardware/Programmable) precision label in that case.
-                m_aprioriCalibration = TapeCalibration.Apriori(DriveProfileKey, capacity, LtoGeneration);
-                m_ewMechanism = ewIsUseful ? backendMech : EarlyWarningMechanism.Uncalibrated;
-            }
-        }
-        else
-        {
-            // Capacity unknown: rely solely on the backend's physical EW if it has one.
-            m_ewMechanism = ewIsUseful ? backendMech : EarlyWarningMechanism.None;
-        }
+        EarlyWarningStrategy? strategy = EarlyWarningStrategy.Select(env, out EarlyWarningMechanism mechanism);
+        EwTracker.SetStrategy(strategy, mechanism);
     }
-
-    // TEMPORARY write-position notification, used ONLY for the special "repositioned but not yet written"
-    //  case (e.g. overwriting an earlier backup set). The drive's Remaining is capacity−EOD, which is
-    //  stale after a backward seek, so an overwrite would trip a premature logical early warning and clamp
-    //  every write to zero. While active, the EW logic uses (capacity − approxWrittenBytes) instead. The
-    //  drive CLEARS it by itself on the first actual write (WriteDirect / WriteFilemark / WriteSetmark),
-    //  after which the write has reset EOD and MediaParams.Remaining is authoritative again (with our
-    //  usual calibration adjustments). It intentionally does NOT affect the public EstimateActualRemaining
-    //  / service-level Writable, which stay on the drive figure — the override is EW-decision-only.
-    private long m_notifiedApproxWrittenBytes = -1L;
-
-    private bool HasWritePositionNotification => m_notifiedApproxWrittenBytes >= 0L;
 
     /// <summary>
     /// Temporarily informs the drive of the approximate bytes already on tape BEFORE the position where
     /// content writing will resume, so its stale <c>capacity − EOD</c> Remaining does not trip a premature
     /// early warning when OVERWRITING existing content. Cleared automatically on the first write (or pass a
     /// negative value to clear explicitly). Only meaningful while a TOC reserve is armed (TOC-in-set).
+    /// It intentionally does NOT affect the public <see cref="EstimateActualRemaining"/>, which stays on
+    /// the drive figure — the override is EW-decision-only.
     /// </summary>
     public void NotifyNextContentWritePosition(long approxWrittenBytes)
-        => m_notifiedApproxWrittenBytes = approxWrittenBytes >= 0L ? approxWrittenBytes : -1L;
-
-    // Actual-remaining estimate for EW DECISIONS only. Identical to EstimateActualRemaining() in steady
-    //  state, but while the temporary write-position notification is active it substitutes
-    //  (Capacity − approxWrittenBytes) — a proxy for the driver's reported (capacity−EOD) remaining once
-    //  writing resumes — for the stale drive Remaining, then applies the SAME calibration adjustment via
-    //  the shared core. Post physical EW the core ignores the reported source and byte-counts, as usual.
-    private long EstimatedContentRemainingForEw()
-    {
-        if (!HasWritePositionNotification)
-            return EstimateActualRemaining();
-
-        long reported = Math.Max(0L, Capacity - m_notifiedApproxWrittenBytes);
-        ITapeCalibration? cal = EffectiveCalibration;
-        return cal is null ? reported : EstimateActualRemainingCore(cal, reported);
-    }
-
-    /// <summary>
-    /// The pure estimate logic shared by <see cref="EstimateActualRemaining"/> and
-    /// <see cref="EvaluateLogicalEarlyWarning"/>, given an already-fetched <paramref name="reported"/>
-    /// value — so callers can control (and throttle) the device poll themselves.
-    /// <para>
-    /// Before physical EW → the calibrated <c>ReportedRemaining → ActualRemaining</c> curve.
-    /// After physical EW → the precise, self-anchored per-cartridge byte-count from the EW landmark
-    /// (<c>EwToEomDistance − bytesSinceEw</c>). We TRUST the byte-count in the tail rather than combine it
-    /// with the curve: the curve is unreliable there — on collapse drives (LTO-0..3) it has already
-    /// dropped to ~0 while real capacity remains, so a min() would wrongly abandon the writable tail; the
-    /// byte-count can never OVER-estimate (measured landmarks are exact; a-priori landmarks are set ≤ the
-    /// real runway), so it never risks an overrun. <paramref name="reported"/> is IGNORED post-EW.
-    /// </para>
-    /// </summary>
-    private long EstimateActualRemainingCore(ITapeCalibration cal, long reported)
-    {
-        if (m_physicalEwSeen)
-            return Math.Max(0L, cal.EwToEomDistance - BytesAfterPhysicalEw());
-
-        return cal.TranslateReportedToActual(reported);
-    }
-
-    /// <summary>
-    /// Maps the backend's physical early warning + calibrated ReportedRemaining onto the caller's
-    /// logical <see cref="EarlyWarning"/> reserve. With no reserve requested or no matching
-    /// calibration it surfaces the physical EW 1:1 — which is exactly what a calibration RUN sees,
-    /// since the calibrator loads no calibration.
-    /// </summary>
-    private bool EvaluateLogicalEarlyWarning(int written, bool physicalEw)
-    {
-        // No reserve requested → surface the drive's physical EW 1:1 (legacy; and exactly what a
-        //  calibration RUN needs to capture the landmark). Sticky so the once-seen landmark never flickers.
-        if (m_desiredEarlyWarning <= 0L)
-            return IsEarlyWarning || physicalEw;
-
-        // No calibration / unknown capacity → physical EW only, likewise sticky.
-        ITapeCalibration? cal = EffectiveCalibration;
-        if (cal is null)
-            return IsEarlyWarning || physicalEw;
-
-        // Throttle the costly device-Remaining poll of the pre-physical-EW curve regime. We skip it ONLY
-        //  while EW is NOT currently latched (and no cheap fresh estimate is available): preserving the
-        //  un-latched state avoids a device query on every write far from EOM. We deliberately do NOT skip
-        //  while EW IS latched — a fresh estimate is then worth it, so a reposition/overwrite that genuinely
-        //  freed room can CLEAR the latch on the next accepted write instead of it lingering (the overwrite
-        //  bug). With a write-position notification or after physical EW the estimate needs no device poll,
-        //  so we always evaluate.
-        if (!IsEarlyWarning && !HasWritePositionNotification && !m_physicalEwSeen)
-        {
-            m_bytesSinceRemainingPoll += written;
-            if (m_bytesSinceRemainingPoll < RemainingPollInterval)
-                return false; // not latched, between polls (physicalEw necessarily false here) ⇒ no EW yet
-            m_bytesSinceRemainingPoll = 0L;
-        }
-
-        // A fresh estimate DEFINITIVELY sets the logical EW: fires when ≤ the reserve, and CLEARS a
-        //  previously-latched EW when there is room again. Also paces the next poll / arms the clamp.
-        long est = EstimatedContentRemainingForEw();
-        m_writableHeadroomAtLastPoll = est - m_desiredEarlyWarning;
-        return est <= m_desiredEarlyWarning;
-        // Do NOT "|| physicalEw": in the pre-EW regime physicalEw is provably false (see above); in the post-EW
-        //  regime firing on it would wrongly abandon the calibrated tail runway (e.g. LTO-4+'s ~30 GB).
-    }
-
-    /// <summary>
-    /// Clamps a pending write so it cannot overrun the requested early-warning reserve in a single
-    /// call. Logical EW is necessarily evaluated AFTER a write, so a write that is large relative to
-    /// the reserve could otherwise consume the reserve -- the room set aside for the TOC -- before
-    /// anyone gets a chance to react. This is the pre-write counterpart to
-    /// <see cref="EvaluateLogicalEarlyWarning"/>.
-    /// <para>
-    /// Deliberately cheap and self-limiting: it only engages once the write is big enough to matter
-    /// relative to the headroom still ahead of the reserve, so on real drives -- where a 256 KiB write
-    /// sits against gigabytes of headroom -- it never fires and costs a single comparison. It becomes
-    /// active exactly in the coarse-granularity regime (tiny emulated media, a nearly-full cartridge,
-    /// or a genuinely huge write) where the post-hoc signal is too late to be useful.
-    /// </para>
-    /// </summary>
-    /// <param name="toWrite">Block-aligned byte count to write; reduced in place if it would overrun.</param>
-    /// <returns>True if the write was clamped, i.e. the reserve boundary is being reached now.</returns>
-    private bool ClampWriteToEarlyWarning(ref int toWrite)
-    {
-        if (m_desiredEarlyWarning <= 0L || IsEarlyWarning)
-            return false;
-
-        // Only worth checking once a single write could eat a meaningful part of the headroom still
-        //  ahead of the reserve. Gauged against the HEADROOM (not the reserve, which may dwarf what is
-        //  actually left), using the value cached by the EW poll so this stays off the hot path: on a
-        //  real drive a 256 KiB write against GB of headroom exits on one comparison.
-        if (m_writableHeadroomAtLastPoll != long.MaxValue
-            && toWrite < m_writableHeadroomAtLastPoll / 4L)
-            return false;
-
-        long writable = EstimatedContentRemainingForEw() - m_desiredEarlyWarning;
-        m_writableHeadroomAtLastPoll = writable; // refresh the pacing hint; we just paid for the query
-        if (writable >= toWrite)
-            return false;
-
-        uint blockSize = BlockSize;
-        long aligned = writable > 0L && blockSize > 0
-            ? writable - (writable % blockSize)
-            : 0L;
-
-        m_logger.LogInformation(
-            "{Prefix}: Clamping write of {ToWrite} B to {Aligned} B to preserve the {Reserve} B early-warning reserve",
-            LogPrefix, toWrite, aligned, m_desiredEarlyWarning);
-
-        toWrite = (int)Math.Min(aligned, toWrite);
-        return true;
-    }
-
-    /// <summary>
-    /// Physical-tape bytes written since the built-in early warning fired, measured from the DRIVE's
-    /// authoritative logical block position (blocks × block size) and carried correctly across any
-    /// mid-stream block-size change. Returns 0 before physical EW.
-    /// </summary>
-    private long BytesAfterPhysicalEw()
-    {
-        if (m_ewAnchorBlock < 0L)
-            return 0L;
-        long cur = GetCurrentBlock();
-        long spaced = cur > m_ewAnchorBlock ? (cur - m_ewAnchorBlock) * (long)BlockSize : 0L;
-        return m_bytesAfterPhysicalEwCarry + spaced;
-    }
+        => EwTracker.NotifyWritePosition(approxWrittenBytes);
 
     #endregion // *** Early Warning ***
 
@@ -1029,18 +705,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
     /// in the tail). See the calibration design notes.
     /// </para>
     /// </summary>
-    public long EstimateActualRemaining()
-    {
-        long reported = GetReportedContentRemaining();
-        if (reported < 0L)
-            return 0L;
-
-        ITapeCalibration? cal = EffectiveCalibration;
-        if (cal is null)
-            return reported;
-
-        return EstimateActualRemainingCore(cal, reported);
-    }
+    public long EstimateActualRemaining() => EwTracker.EstimateRemaining();
 
     #endregion // *** Calibration ***
 
@@ -1111,7 +776,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         m_mediaParams = null;
 
         ResetEarlyWarningRuntime();
-        m_desiredEarlyWarning = 0L;
+        EwTracker.Disarm();
         SelectEarlyWarningMechanism();   // → None (reserve cleared / media gone)
 
         InvalidatePartitionCache();
@@ -1250,13 +915,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
 
         // If we're past physical EW, freeze bytes-after-EW in the OLD block-size frame, then
         //  re-anchor at the current block so subsequent counting uses the NEW block size.
-        if (m_ewAnchorBlock >= 0L)
-        {
-            long cur = GetCurrentBlock();
-            if (cur > m_ewAnchorBlock)
-                m_bytesAfterPhysicalEwCarry += (cur - m_ewAnchorBlock) * BlockSize;
-            m_ewAnchorBlock = cur;
-        }
+        EwTracker.OnBlockSizeChanging(BlockSize);
 
         if (!m_backend.SetBlockSize(size))
         {
@@ -1300,7 +959,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         if (m_onContentPartition)
         {
             CacheContentMediaParams(EnsureMediaParams()); // refresh content capacity cache asap
-            ReevaluateEarlyWarningAfterReposition(block);
+            EwTracker.OnRepositioned(block);
         }
         else if (m_onInitiatorPartition)
             EnsureMediaParams();  // fills the initiator capacity cache (Design-TocReserve §9.2.1)
@@ -1338,7 +997,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         if (!IsMediaLoaded)
             return false;
 
-        if (!m_backend.WriteFilemarks(count, out bool physicalEw))
+        if (!m_backend.WriteFilemarks(count, out bool pew, out bool physicalEw))
         {
             SyncErrorFrom(m_backend);
             LogErrorAsDebug("Failed to write filemark(s)");
@@ -1346,7 +1005,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         }
 
         OnWritten(); // writing a mark resets EOD → notification no longer needed, and MediaParams.Remaining needs to be refreshed
-        CapturePhysicalEarlyWarning(physicalEw);
+        EwTracker.OnTapemarksWritten(pew, physicalEw);
 
         m_logger.LogTrace("{Prefix}: Wrote {Count} filemark(s)", LogPrefix, count);
         return true;
@@ -1402,7 +1061,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         if (!IsMediaLoaded)
             return false;
 
-        if (!m_backend.WriteSetmarks(count, out bool physicalEw))
+        if (!m_backend.WriteSetmarks(count, out bool pew, out bool physicalEw))
         {
             SyncErrorFrom(m_backend);
             LogErrorAsDebug("Failed to write setmark(s)");
@@ -1410,7 +1069,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         }
 
         OnWritten(); // writing a mark resets EOD → notification no longer needed, and MediaParams.Remaining needs to be refreshed
-        CapturePhysicalEarlyWarning(physicalEw);
+        EwTracker.OnTapemarksWritten(pew, physicalEw);
 
         m_logger.LogTrace("{Prefix}: Wrote {Count} setmark(s)", LogPrefix, count);
         return true;
@@ -1493,72 +1152,6 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         }
 
         m_logger.LogTrace("{Prefix}: Fast forwarded to end", LogPrefix);
-        return true;
-    }
-
-    /// <summary>
-    /// Plans a write against the reserve it will need (Design-TocReserve §4.3): writes the largest prefix of <c>b</c>
-    ///  blocks with <c>b × BlockSize + reserveForBlocks(b) ≤ estimated remaining</c>, and grows the reserve to
-    ///  <c>reserveForBlocks(b)</c> — never lowering it (TR-2), never arming one (no reserve → no planning).
-    /// </summary>
-    /// <returns><see langword="true"/> when the write was trimmed: the set must end after it.</returns>
-    /// <remarks>
-    /// <para>
-    /// <b>Cheap path</b> — no device query — when the write plus the reserve's growth is well inside the headroom cached
-    ///  at the last poll: the clamp's own rule ("actual ≥ ¾ of cached") then still leaves more than the write.
-    /// </para>
-    /// <para>
-    /// <b>Slow path</b> — one estimate, then a descending scan: <paramref name="reserveForBlocks"/> is a monotone step
-    ///  function, cheap to evaluate (a binary search and a snapshotted formula), so the scan costs no I/O.
-    /// </para>
-    /// </remarks>
-    private bool PlanWriteAgainstTocReserve(ref int toWrite, Func<int, long> reserveForBlocks)
-    {
-        long desired = m_desiredEarlyWarning;
-        if (desired <= 0L)
-            return false; // no reserve armed: nothing to plan against
-
-        int blockSize = (int)BlockSize;
-        int blocks = toWrite / blockSize;
-        long full = Math.Max(desired, reserveForBlocks(blocks));
-        long growth = full - desired;
-
-        if (!IsEarlyWarning && m_writableHeadroomAtLastPoll != long.MaxValue
-            && toWrite + growth < m_writableHeadroomAtLastPoll / 4L)
-        {
-            if (growth > 0L)
-            {
-                Volatile.Write(ref m_desiredEarlyWarning, full);
-                m_writableHeadroomAtLastPoll -= growth;
-            }
-            return false;
-        }
-
-        long available = EstimatedContentRemainingForEw();
-        int best = 0;
-        for (int b = blocks; b > 0; b--)
-        {
-            if ((long)b * blockSize + Math.Max(desired, reserveForBlocks(b)) <= available)
-            {
-                best = b;
-                break;
-            }
-        }
-
-        long chosen = Math.Max(desired, reserveForBlocks(best));
-        Volatile.Write(ref m_desiredEarlyWarning, chosen);
-        m_writableHeadroomAtLastPoll = available - chosen;
-
-        if (best == blocks)
-        {
-            if (chosen > desired)
-                m_logger.LogTrace("{Prefix}: TOC reserve {Old} B → {New} B for this write", LogPrefix, desired, chosen);
-            return false;
-        }
-        m_logger.LogInformation(
-            "{Prefix}: Write of {Blocks} block(s) trimmed to {Best}: the TOC of the files it starts needs a {Reserve} B reserve",
-            LogPrefix, blocks, best, chosen);
-        toWrite = best * blockSize;
         return true;
     }
 
@@ -1714,8 +1307,10 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
         {
             if (toBlock < 0)
                 toBlock = CurrentBlock;
-            ReevaluateEarlyWarningAfterReposition(toBlock);
+            EwTracker.OnRepositioned(toBlock);
         }
+        else
+            EwTracker.OnMovedAhead();          // the write pass ends, the landmarks stay
     }
 
     // The first actual write reset EOD, so the drive's Remaining is authoritative again and MediaParams
@@ -1723,7 +1318,7 @@ public class TapeDrive(ILoggerFactory loggerFactory, TapeDriveBackend backend)
     private void OnWritten()
     {
         InvalidateMediaParams(keepBlockSize: true); // EOD changed ⇒ Remaining changes, too
-        m_notifiedApproxWrittenBytes = -1L; // writing resets EOD → notification no longer needed
+        EwTracker.OnEodMoved();                     // writing resets EOD → notification no longer needed
     }
 
     /// <summary>
