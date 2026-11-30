@@ -49,6 +49,31 @@ public class OnnxProviderTests : IDisposable
         Assert.False(provider.Descriptor.RequiresApiKey);
     }
 
+    [Fact]
+    public void Descriptor_UsesFileEndpointWithOnnxFilter()
+    {
+        var descriptor = new OnnxProvider().Descriptor;
+
+        Assert.Equal(AiEndpointKind.File, descriptor.EndpointKind);
+        Assert.False(string.IsNullOrWhiteSpace(descriptor.EndpointHint));
+        Assert.Contains("*.onnx", descriptor.EndpointFilter);
+    }
+
+    [Fact]
+    public void Catalog_NetworkProvidersKeepUrlEndpoint()
+    {
+        // Anything reached over the network (non-local, or with an http(s) default)
+        //  must keep the one-line URL editor.
+        var network = AiProviderCatalog.CreateDefault().Providers
+            .Select(p => p.Descriptor)
+            .Where(d => d.Location != AiProviderLocation.Local ||
+                        d.DefaultEndpoint is { IsFile: false })
+            .ToList();
+
+        Assert.NotEmpty(network);
+        Assert.All(network, d => Assert.Equal(AiEndpointKind.Url, d.EndpointKind));
+    }
+
     // ── ProbeAsync — healthy ─────────────────────────────────────────────────
 
     [Fact]

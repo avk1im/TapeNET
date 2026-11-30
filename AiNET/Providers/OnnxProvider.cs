@@ -46,7 +46,10 @@ public sealed class OnnxProvider : IAiProvider
         DisplayName:     "ONNX (in-process)",
         DefaultEndpoint: null,
         RequiresApiKey:  false,
-        Capabilities:    AiCapabilities.Embeddings);
+        Capabilities:    AiCapabilities.Embeddings,
+        EndpointKind:    AiEndpointKind.File,
+        EndpointHint:    "BERT-style embedding model (vocab.txt alongside)",
+        EndpointFilter:  "ONNX model (*.onnx)|*.onnx");
 
     /// <inheritdoc/>
     public AiProviderDescriptor Descriptor => _descriptor;

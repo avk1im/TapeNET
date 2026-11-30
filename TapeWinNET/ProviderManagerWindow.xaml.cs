@@ -219,6 +219,13 @@ public partial class ProviderManagerWindow : Window, IHelpPaneHost
             foreach (var entry in _registry.Entries)
             {
                 var descriptor = _registry.DescriptorFor(entry);
+
+                // A built-in whose kind this app's catalog does not offer (e.g. the
+                //  embeddings-only ONNX provider, or one seeded by another AiNET host)
+                //  cannot be removed nor used here, so it is not listed at all.
+                if (descriptor is null && entry.IsBuiltIn)
+                    continue;
+
                 var row = new EntryRow(entry, descriptor) { IsCurrent = IsCurrentEntry(entry, descriptor) };
 
                 if (statuses.TryGetValue(entry.Identity, out var status))
@@ -243,13 +250,11 @@ public partial class ProviderManagerWindow : Window, IHelpPaneHost
         if (_current is null || entry.Kind != _current.Descriptor.Kind)
             return false;
 
-        // The live endpoint may carry a probe-resolved path (e.g. /v3), so
-        //  compare on scheme+host+port only.
+        // The live endpoint may carry a probe-resolved path (e.g. /v3), so network
+        //  endpoints compare on scheme+host+port only; local folders on the full path.
         var endpoint = entry.ResolveEndpoint(descriptor);
         return endpoint is not null &&
-               string.Equals(endpoint.GetLeftPart(UriPartial.Authority),
-                             _current.Endpoint.GetLeftPart(UriPartial.Authority),
-                             StringComparison.OrdinalIgnoreCase);
+               AiProviderEntry.EndpointIdentity(endpoint) == AiProviderEntry.EndpointIdentity(_current.Endpoint);
     }
 
     private void PreselectCurrent()
@@ -345,21 +350,12 @@ public partial class ProviderManagerWindow : Window, IHelpPaneHost
         if (pick.ShowDialog() != true || pick.SelectedIndex < 0)
             return;
 
-        var kind = kinds[pick.SelectedIndex].Kind;
+        var (kind, label) = kinds[pick.SelectedIndex];
 
-        var ask = new AskDialog(
-            "Add Provider", "Endpoint address (for example http://192.168.1.50:11434):",
-            "http://") { Owner = this };
-
-        if (ask.ShowDialog() != true)
+        var uri = EndpointEditor.Edit(this, "Add Provider", _registry.DescriptorFor(kind),
+            label, current: null, isBuiltIn: false);
+        if (uri is null)
             return;
-
-        if (!Uri.TryCreate(ask.Answer, UriKind.Absolute, out var uri))
-        {
-            SimpleBox.Show(this, $"'{ask.Answer}' is not a valid absolute URI.",
-                "Invalid Address", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
 
         if (_registry.Add(kind, uri) is null)
         {
@@ -382,30 +378,16 @@ public partial class ProviderManagerWindow : Window, IHelpPaneHost
     }
 
     /// <summary>
-    /// Prompts for a new endpoint for <paramref name="row"/> and writes it through.
+    /// Prompts for a new endpoint for <paramref name="row"/> — address box, file
+    ///  or folder picker as the provider requires — and writes it through.
     /// </summary>
     /// <returns><see langword="true"/> when the endpoint was changed.</returns>
     private bool EditEndpoint(EntryRow row)
     {
-        var defaultEp = row.Descriptor?.DefaultEndpoint;
-        var prompt = row.IsBuiltIn
-            ? $"Endpoint address for {row.DisplayName}" +
-              (defaultEp is not null ? $" (default {defaultEp}):" : ":")
-            : "Endpoint address:";
-        var initial = row.Entry.ResolveEndpoint(row.Descriptor)?.ToString()
-            ?? (row.Entry.Kind == AiProviderKind.Onnx ? "file:///" : "http://");
-
-        var ask = new AskDialog("Edit Provider", prompt, initial) { Owner = this };
-
-        if (ask.ShowDialog() != true)
+        var uri = EndpointEditor.Edit(this, "Edit Provider", row.Descriptor, row.DisplayName,
+            row.Entry.ResolveEndpoint(row.Descriptor), row.IsBuiltIn);
+        if (uri is null)
             return false;
-
-        if (!Uri.TryCreate(ask.Answer, UriKind.Absolute, out var uri))
-        {
-            SimpleBox.Show(this, $"'{ask.Answer}' is not a valid absolute URI.",
-                "Invalid Address", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return false;
-        }
 
         _registry.SetEndpoint(row.Entry, uri);
         ReloadRows();
@@ -639,7 +621,7 @@ public partial class ProviderManagerWindow : Window, IHelpPaneHost
     // ───────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// The provider kinds a user can meaningfully add by address.
+    /// The provider kinds a user can meaningfully add by address or folder.
     /// </summary>
     /// <remarks>
     /// Cloud providers are excluded: they have fixed endpoints and appear
@@ -652,5 +634,6 @@ public partial class ProviderManagerWindow : Window, IHelpPaneHost
         (AiProviderKind.Ollama,           "Ollama (LAN)"),
         (AiProviderKind.LmStudio,         "LM Studio (LAN)"),
         (AiProviderKind.Ovms,             "OpenVINO Model Server (LAN)"),
+        (AiProviderKind.OnnxGenAi,        "ONNX GenAI model folder (local, in-process)"),
     ];
 }

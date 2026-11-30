@@ -33,5 +33,10 @@ public enum AiProviderKind
     Custom,
 
     /// <summary>Local OpenVINO Model Server (<c>http://localhost:8000</c>, API under <c>/v3</c>).</summary>
-    Ovms
+    Ovms,
+
+    /// <summary>
+    /// In-process ONNX Runtime GenAI chat model (folder with <c>genai_config.json</c>). Chat only.
+    /// </summary>
+    OnnxGenAi
 }

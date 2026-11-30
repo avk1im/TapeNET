@@ -2,7 +2,7 @@
 
 > **Status:** Implemented and in use by `HelpNET` (RAG / semantic help) and `FclAiNET` (natural language → FCL), both hosted in TapeWinNET.
 > **Related documents:** [Design-Help.md](Design-Help.md) (HelpNET engine), [Design-HelpContent.md](Design-HelpContent.md) (content and embeddings pipeline), [Design-TapeWinHelp.md](Design-TapeWinHelp.md) (WPF integration, including the app-side AI session host).
-> **History:** This document replaces sections 2, 4 and 8 of the former monolithic `Design-Help.md` (archived in `docs/Retired/Design-Help-Monolith.md`).
+> **History:** This document replaces sections 2, 4 and 8 of the former monolithic `Design-Help.md` (archived in `docs/Retired/Design-Help-Monolith.md`). The ONNX GenAI chat provider and endpoint-editing design (formerly `Design-OnnxChat.md`, archived in `docs/Retired/`) is merged into §4.1 and §5.
 
 ---
 
@@ -10,7 +10,7 @@
 
 `AiNET` is the single source of `IChatClient` and `IEmbeddingGenerator<string, Embedding<float>>` instances for the whole solution. It provides:
 
-- **Pluggable providers:** local (Ollama, LM Studio, ONNX), LAN (OpenAI-compatible servers, OpenVINO Model Server) and cloud (OpenAI, Azure OpenAI, Anthropic).
+- **Pluggable providers:** local (Ollama, LM Studio, in-process ONNX embeddings and ONNX GenAI chat), LAN (OpenAI-compatible servers, OpenVINO Model Server) and cloud (OpenAI, Azure OpenAI, Anthropic).
 - **A persistent provider registry:** user-editable list, enabled state, order, endpoint overrides and pinned models.
 - **Discovery and probing:** parallel health checks, model listing, and auth-failure detection.
 - **Credential storage:** keys are kept in Windows Credential Manager and never in JSON settings.
@@ -24,7 +24,7 @@
 | Item | Value |
 |---|---|
 | TFM | `net8.0`, `AllowUnsafeBlocks` (CsWin32 pointer signatures) |
-| Packages | `Microsoft.Extensions.AI` / `.Abstractions` / `.OpenAI` 10.11.0, `Azure.AI.OpenAI` 2.1.0, `Anthropic.SDK` 5.10.0, `Microsoft.Extensions.Http` 8.*, `Microsoft.ML.OnnxRuntime` 1.31.1, `Microsoft.ML.Tokenizers` 2.0.1, `Microsoft.Windows.CsWin32` 0.3.367 (private) |
+| Packages | `Microsoft.Extensions.AI` / `.Abstractions` / `.OpenAI` 10.11.0, `Azure.AI.OpenAI` 2.1.0, `Anthropic.SDK` 5.10.0, `Microsoft.Extensions.Http` 8.*, `Microsoft.ML.OnnxRuntime` 1.31.1, `Microsoft.ML.OnnxRuntimeGenAI` 0.19.0 (CPU; shares the ORT native runtime; used by the ONNX GenAI chat provider, see §4.1), `Microsoft.ML.Tokenizers` 2.0.1, `Microsoft.Windows.CsWin32` 0.3.367 (private) |
 | Consumers | `HelpNET`, `FclAiNET`, `TapeWinNET`, `FclAiNET.Test` |
 | Tests | `AiNET.Tests` (xUnit) |
 
@@ -32,9 +32,10 @@
 
 ```
 AiNET/
-  AiProviderKind.cs              None, Ollama, LmStudio, Onnx, OpenAiCompatible, OpenAi, AzureOpenAi, Anthropic, Custom, Ovms
+  AiProviderKind.cs              None, Ollama, LmStudio, Onnx, OpenAiCompatible, OpenAi, AzureOpenAi, Anthropic, Custom, Ovms, OnnxGenAi
   AiProviderLocation.cs          Local | LocalNetwork | Cloud (UI grouping only)
   AiCapabilities.cs              [Flags] Chat | Embeddings | Tools
+  AiEndpointKind.cs              Url | File | Folder (host UI hint for endpoint entry)
   AiProviderDescriptor.cs        static provider metadata (record)
   AiProviderConfig.cs            descriptor + endpoint + key + model ids (record); NoAiProvider sentinel
   AiProviderProbeResult.cs       probe outcome (health, models, latency, IsAuthFailure)
@@ -50,7 +51,8 @@ AiNET/
   CredentialManagerSecretStore.cs, InMemorySecretStore.cs, NativeMethods.txt
   LanHostsRegistry.cs            legacy lan-hosts.json, now only a migration source
   Providers/                     Ollama, LmStudio, Onnx (+ OnnxEmbeddingGenerator), OpenAiCompatible, Ovms,
-								 OpenAi, AzureOpenAi, Anthropic
+								 OpenAi, AzureOpenAi, Anthropic,
+								 OnnxGenAi (+ OnnxGenAiChatClient, OnnxGenAiPromptFormatter, OnnxGenAiModelInfo)
   Internal/OpenAiModelProbe.cs   shared GET /v1/models probe (incl. HTTP 410 "retired" handling)
 ```
 
@@ -59,7 +61,10 @@ AiNET/
 ```csharp
 public sealed record AiProviderDescriptor(
 	AiProviderKind Kind, AiProviderLocation Location, string DisplayName,
-	Uri? DefaultEndpoint, bool RequiresApiKey, AiCapabilities Capabilities);
+	Uri? DefaultEndpoint, bool RequiresApiKey, AiCapabilities Capabilities,
+	AiEndpointKind EndpointKind = AiEndpointKind.Url,   // how a host UI edits the endpoint
+	string? EndpointHint = null,                        // e.g. "Folder containing genai_config.json"
+	string? EndpointFilter = null);                     // file-dialog filter for File endpoints
 
 public sealed record AiProviderConfig(
 	AiProviderDescriptor Descriptor, Uri Endpoint, string? ApiKey,
@@ -89,7 +94,7 @@ public interface IAiSession : IAsyncDisposable
 }
 ```
 
-`AiProviderCatalog.CreateDefault()` registers every adapter in §4. `Custom` is a reserved kind and has no adapter.
+`AiProviderCatalog.CreateDefault()` registers every adapter in §4. `CreateDefault(AiCapabilities required)` registers only those offering all `required` capabilities. TapeWinNET uses `CreateDefault(AiCapabilities.Chat)`, so the embeddings-only ONNX provider is not offered there, because Help ships its own embedder. `Custom` is a reserved kind and has no adapter.
 
 ## 4. Provider adapters (as implemented)
 
@@ -97,7 +102,8 @@ public interface IAiSession : IAsyncDisposable
 |---|---|---|---|---|---|
 | `OllamaProvider` | Ollama / Local | `http://localhost:11434` | ✓ | ✓ | Models via `/api/tags`. |
 | `LmStudioProvider` | LmStudio / Local | `http://localhost:1234` | ✓ | ✓ | OpenAI-compatible `/v1/*`. The source comments still say "Phase 1 stub". The adapter works through the OpenAI-compatible base, but it has no dedicated tests. |
-| `OnnxProvider` | Onnx / Local | `file:///…/model.onnx` | — | ✓ in-process | `BertTokenizer` from `vocab.txt` (or `Options["VocabPath"]`). Supports 2-D and 3-D outputs (3-D outputs are mean-pooled), with L2 normalization. |
+| `OnnxProvider` | Onnx / Local | `file:///…/model.onnx` | — | ✓ in-process | `BertTokenizer` from `vocab.txt` (or `Options["VocabPath"]`). Supports 2-D and 3-D outputs (3-D outputs are mean-pooled), with L2 normalization. `EndpointKind = File` (`*.onnx` filter). |
+| `OnnxGenAiProvider` | OnnxGenAi / Local | `%USERPROFILE%\ONNX\Models` (`file:///…`) | ✓ in-process | — | ONNX Runtime GenAI on the CPU (e.g. Phi-3.5-mini-instruct int4). `EndpointKind = Folder`: a model folder, or a models root whose model subfolders are reported as chat models and selected by `ChatModelId`. The probe checks the folder layout only, and the model loads lazily on the first request. No tool calling (tools are ignored). `Options`: `ChatTemplate` (`auto`/`model`/`phi3`/`chatml`), `MaxLength` (prompt+output cap, default 8192; bounds the KV cache), `MaxOutputTokens` (default 1024). See §4.1. |
 | `OpenAiCompatibleProvider` | OpenAiCompatible / LAN | user-supplied | ✓ | ✓ | Generic LAN gateway (vLLM, LocalAI, …). |
 | `OvmsProvider` | Ovms / LAN | user-supplied | ✓ | ✓ | Subclass of the OpenAI-compatible adapter that routes to OVMS's `/v3` OpenAI API. |
 | `OpenAiProvider` | OpenAi / Cloud | `https://api.openai.com` | ✓ | ✓ | Real `GET /v1/models` probe, so an invalid key is rejected up front. |
@@ -106,16 +112,88 @@ public interface IAiSession : IAsyncDisposable
 
 > **Removed:** the GitHub Models adapter was retired together with the service. A registry entry whose kind is no longer in the catalog remains visible and removable (`DescriptorFor` returns `null`), and the generic HTTP 410 handling in `OpenAiModelProbe` reports retirement cleanly.
 
+### 4.1 ONNX GenAI chat provider
+
+Runs a chat model in-process on the CPU, with no server and no network. Together with Help's bundled ONNX embedder, this gives TapeWin a fully offline hybrid **Rag** mode (see [Design-TapeWinHelp.md](Design-TapeWinHelp.md)). It is kept separate from `OnnxProvider` (embeddings) because the runtime, model format and endpoint kind all differ.
+
+**Runtime and packaging**
+
+- The GenAI CPU package does not bundle its own ORT. It binds to the `onnxruntime.dll` from `Microsoft.ML.OnnxRuntime`, so there is one ORT native runtime per process and only a version constraint.
+  - Minimum ORT per GenAI release: 0.17.1 → 1.30.0, 0.18.0/0.19.0 → 1.31.0, 0.20.0 → 1.32.0.
+  - Moving to GenAI 0.20+ requires bumping ORT to 1.32.0 in AiNET, HelpNET and HelpIndexBuilder together; otherwise the build fails with NU1605 downgrade errors.
+  - Guarded by `OnnxRuntimeCoexistenceTests`.
+- Footprint (win-x64): `onnxruntime-genai.dll` (9.3 MB) plus the managed wrapper (0.1 MB). `onnxruntime.dll` was already shipped.
+- CPU only. The GPU variants (`.DirectML`, `.Cuda`) are mutually exclusive packages and need their own model folders; they could later be selected through a build property.
+- Model files are not shipped; the user downloads one (see below).
+
+**Endpoint and probe**
+
+- `OnnxGenAiModelInfo.TryFindModels` resolves the endpoint:
+  - A folder holding `genai_config.json` is a model folder. If its config is broken, that error is reported rather than falling back to a models-root lookup.
+  - Otherwise the folder's valid immediate subfolders (`genai_config.json` plus at least one `*.onnx`) are its models, sorted by name. Other subfolders, such as an embedding model, are skipped.
+- `CreateChatClient` picks the model named by `ChatModelId` (case-insensitive) and falls back to the first. A single model folder is always used as is. The client reports the folder name as its model id.
+- The probe checks the folder layout only. `new OnnxGenAiProvider(validateLoad: true)` also loads each model and tokenizer for diagnostics. It is a constructor parameter because probes receive no `AiProviderConfig`; the catalog registers the default (`false`).
+- `genai_config.json` supplies `model.type` (template fallback) and `model.context_length` (token cap).
+
+**Chat client (`OnnxGenAiChatClient`; pure helpers in `OnnxGenAiPromptFormatter`)**
+
+- **Loading:** creating the client is cheap. `Model` and `Tokenizer` load on the first request under the generation gate (one generation at a time per client), so loading, generation and disposal never overlap. `IsModelLoaded` reports the state; the HelpPane uses it for its "Loading the local AI model…" note.
+- **Templates** (`Options["ChatTemplate"]`):
+  - `auto` (default) tries the model's own template via `Tokenizer.ApplyChatTemplate`. If that fails, it falls back to a built-in one by `model.type` (`qwen*` → ChatML, otherwise Phi-3) and caches the fallback.
+  - `model` forces the model's template; `phi3` and `chatml` force a built-in one.
+  - Tool messages and empty system messages are dropped.
+- **Token budget (memory finding):** GenAI reserves the KV cache for the full `max_length`. Model configs often declare the whole context window (Phi-3.5: 131072, i.e. tens of GB). The client therefore always sets `max_length` = prompt + output, capped by `Options["MaxLength"]` (default 8192) and `context_length`.
+  - Output defaults to `Options["MaxOutputTokens"]` (default 1024) unless `ChatOptions.MaxOutputTokens` is set.
+  - A prompt at or above the cap fails with an `InvalidOperationException` naming the option.
+  - Help's RAG prompts stay well below 8192.
+- **Search options:** `Temperature` 0 → greedy (`do_sample=false`); `Temperature` > 0 → `do_sample=true` + `temperature`. `TopP` and `TopK` are applied only when > 0. Unset values keep the `genai_config.json` defaults.
+- **Streaming:** a long-running producer runs the generator loop and passes decoded pieces through a `Channel<string>`.
+  - EOS tokens are not emitted, and the reply's leading whitespace (SentencePiece's word-start space) is trimmed.
+  - The final update carries `FinishReason` (`Stop` on EOS, `Length` at the budget) and `UsageContent`.
+  - `GetResponseAsync` aggregates the stream.
+- **Cancellation** is checked between tokens; the client stays usable afterwards. **Dispose** cancels a running generation and releases the native model once the gate is free; later requests throw `ObjectDisposedException`.
+- **Tools:** `ChatOptions.Tools` are ignored, so `FclAiTranslator` treats the model as tool-less and validates its plain-text output.
+- **Performance** (Intel Core Ultra 9 285K, Phi-3.5-mini int4): model load ≈ 1–2 s with a warm file cache; short replies in well under a second; ≈ 3 GB RAM.
+
+**Getting a model** — the reference model is `microsoft/Phi-3.5-mini-instruct-onnx`, folder `cpu_and_mobile/cpu-int4-awq-block-128-acc-level-4` (≈ 2.8 GB). Place it in its own subfolder of `%USERPROFILE%\ONNX\Models`:
+
+```powershell
+# Either with the Hugging Face CLI …
+pip install -U "huggingface_hub[cli]"
+huggingface-cli download microsoft/Phi-3.5-mini-instruct-onnx `
+	--include "cpu_and_mobile/cpu-int4-awq-block-128-acc-level-4/*" --local-dir $env:USERPROFILE\ONNX\Models\phi35
+# (this nests the model in ...\phi35\cpu_and_mobile\cpu-int4-awq-block-128-acc-level-4; move it up one subfolder level below Models)
+
+# … or file by file with curl (add --ssl-revoke-best-effort if schannel reports CRYPT_E_REVOCATION_OFFLINE)
+$base = "https://huggingface.co/microsoft/Phi-3.5-mini-instruct-onnx/resolve/main/cpu_and_mobile/cpu-int4-awq-block-128-acc-level-4"
+# files: config.json, genai_config.json, special_tokens_map.json, tokenizer.json, tokenizer_config.json,
+#        phi-3.5-mini-instruct-cpu-int4-awq-block-128-acc-level-4.onnx (+ .onnx.data, 2.7 GB)
+# e.g.: curl.exe -L --ssl-revoke-best-effort -o <folder>\genai_config.json "$base/genai_config.json"
+
+# Integration tests use ONNX_GENAI_MODEL_PATH, else the latest phi-<version> folder under %USERPROFILE%\ONNX\Models
+$env:ONNX_GENAI_MODEL_PATH = "$env:USERPROFILE\ONNX\Models\phi-3.5-mini-instruct-cpu-int4"
+dotnet test AiNET.Tests --filter FullyQualifiedName~OnnxGenAi
+```
+
+Other GenAI CPU models (e.g. Qwen2.5 Instruct ONNX builds) work the same way. Set `ChatTemplate=chatml` if GenAI does not understand their own template.
+
 ## 5. Provider registry
 
-`AiProviderEntry` is the persisted row: `Kind`, `Endpoint?` (null → descriptor default), `DisplayName?`, `IsBuiltIn`, `IsEnabled`, `SortOrder`, `PinnedChatModelId?`. `Identity` compares kind and endpoint origin (scheme/host/port). This avoids duplicates when a probe returns a versioned endpoint such as `…/v3`.
+`AiProviderEntry` is the persisted row: `Kind`, `Endpoint?` (null → descriptor default), `DisplayName?`, `IsBuiltIn`, `IsEnabled`, `SortOrder`, `PinnedChatModelId?`. `Identity` compares kind and endpoint via `AiProviderEntry.EndpointIdentity`. Network endpoints compare on origin (scheme/host/port), which avoids duplicates when a probe returns a versioned endpoint such as `…/v3`. `file://` endpoints compare on the full local path, so several local model folders can coexist.
 
 `AiProviderRegistry` (implements `IAiProviderRegistry`):
 
 - Persists to `%LocalAppData%\AiNET\providers.json` and writes through under a lock on every mutation.
 - Seeds built-in entries from the catalog. Built-in entries can be disabled and have their endpoint edited or reset, but they cannot be removed.
 - Migrates the legacy `lan-hosts.json` once; a persisted `Migrated` flag records this.
-- Operations: `Add`, `Remove` (bulk), `SetEnabled`, `SetEndpoint`, `ResetEndpoint`, `SetPinnedChatModel`, `Reorder`, `ProbeAsync`, `HasCredential`, `ClearCredential`, `ResetToDefaults`.
+- Operations: `Add`, `Remove` (bulk), `SetEnabled`, `SetEndpoint`, `ResetEndpoint`, `SetPinnedChatModel`, `Reorder`, `ProbeAsync`, `HasCredential`, `ClearCredential`, `ResetToDefaults`; lookups `DescriptorFor(entry)` and `DescriptorFor(kind)` (the latter lets a host tailor the endpoint editor before an entry exists).
+
+Hosts honor `AiProviderDescriptor.EndpointKind` when editing endpoints: TapeWinNET's `EndpointEditor` shows a one-line address box for `Url` (http/https only), a file picker for `File` and a folder picker for `Folder`, in both the Add and Edit flows of `ProviderManagerWindow`. Prompts show the descriptor's `EndpointHint`, file pickers use its `EndpointFilter`, and pickers open at the current endpoint. The pure conversion `EndpointEditor.TryBuildEndpoint` is unit-tested:
+
+- `Url` input must be an absolute `http(s)://` address with a host. This rejects e.g. `localhost:11434`, which `Uri` would parse with the scheme "localhost".
+- `File`/`Folder` input accepts a fully qualified local or UNC path (quotes stripped) or a `file://` URI. Whether it exists is left to `ProbeAsync`.
+
+**Add...** offers the LAN server kinds and ONNX GenAI model folders. The manager hides built-in entries whose kind is not in the host's catalog, because they could be neither used nor removed.
 
 ## 6. Discovery
 
@@ -192,9 +270,13 @@ A `null` result always means "no AI for now". Consumers must handle it: HelpNET 
 
 | Suite | Coverage |
 |---|---|
-| `DescriptorRoundTripTests` | JSON round-trip of config and preferences. |
+| `DescriptorRoundTripTests` | JSON round-trip of config, descriptor (incl. endpoint hints; legacy JSON without them yields defaults) and preferences. |
 | `OllamaProviderTests` / `OllamaIntegrationTests` | Fake-handler probe and client shape; live tests (auto-skip). |
-| `OnnxProviderTests` / `OnnxIntegrationTests` | Descriptor, probe, vocab handling; real model when `ONNX_MODEL_PATH` is set. |
+| `OnnxProviderTests` / `OnnxIntegrationTests` | Descriptor (incl. `File` endpoint kind), probe, vocab handling; real model when `ONNX_MODEL_PATH` is set. |
+| `OnnxRuntimeCoexistenceTests` | ORT and ORT GenAI native libraries load side by side (pinned ORT version). Must not dispose an `OgaHandle` (it shuts GenAI down process-wide). |
+| `OnnxGenAiProviderTests` / `OnnxGenAiPromptFormatterTests` | Descriptor (incl. default models root), catalog registration and the chat-only catalog filter, folder and models-root probe, model selection by `ChatModelId`, option parsing, lazy client; chat templates, token budget, search-option mapping. |
+| `OnnxGenAiIntegrationTests` | Real GenAI model from `ONNX_GENAI_MODEL_PATH`, else the latest `phi-<version>` folder under `%USERPROFILE%\ONNX\Models` (lookup covered by `OnnxGenAiModelFixtureTests`): probe of the folder and of its parent as a models root, replies, system prompt, streaming, output limit, cancellation, built-in template, dispose during generation. |
+| `AiProviderEntryIdentityTests` | Entry identity: network endpoints by origin, `file://` endpoints by full path; two model folders can be added to the registry, the same one only once. |
 | `OpenAiCompatibleIntegrationTests` | Live LAN server via `remote-test-settings.json` / `AINET_REMOTE_*` (auto-skip). |
 | `CloudProviderTests` | Cloud descriptors, catalog registration, key-less auth-failure probes, Anthropic's null embedder. |
 | `SecretStoreTests` | Key derivation; in-memory and Credential Manager round-trips (Windows `SkippableFact`s). |

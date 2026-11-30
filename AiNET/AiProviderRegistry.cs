@@ -81,8 +81,11 @@ public sealed class AiProviderRegistry : IAiProviderRegistry
     public AiProviderDescriptor? DescriptorFor(AiProviderEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        return _catalog.Find(entry.Kind)?.Descriptor;
+        return DescriptorFor(entry.Kind);
     }
+
+    public AiProviderDescriptor? DescriptorFor(AiProviderKind kind) =>
+        _catalog.Find(kind)?.Descriptor;
 
     public bool HasCredential(AiProviderEntry entry)
     {
