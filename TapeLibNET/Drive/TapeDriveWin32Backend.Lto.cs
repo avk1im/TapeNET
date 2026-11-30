@@ -807,8 +807,7 @@ public partial class TapeDriveWin32Backend
     /// generation (some firmware-updated LTO-4 drives support it; a non-IBM LTO-5+ might not): issues
     /// <c>MODE SENSE(10)</c> with PC=01b (changeable values) for the Device Configuration Extension page
     /// and reports whether any bit of the PEWS field is changeable. Probed once per open handle and
-    /// cached (reset in <see cref="LtoClose"/>); probed by <see cref="LoadMedia"/> so the capability is
-    /// logged on every mount.
+    /// cached (reset in <see cref="LtoClose"/>). Probed lazily — only once PEWS is actually to be set.
     /// <para>An unsupported page is not an error: the probe resets the error state when answering
     /// <see langword="false"/>. A failed query WITHOUT media is not cached — a drive that is not ready
     /// may reject the MODE SENSE regardless of PEW support.</para>

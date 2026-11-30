@@ -334,11 +334,7 @@ public partial class TapeDriveWin32Backend(ILoggerFactory loggerFactory) : TapeD
         m_capacityQuirkDrive = false; // reset capacity quirk on media change
         m_anchoredCapacity = -1L; // reset anchored capacity on media change
 
-        // With media in, the drive answers mode-page queries definitively — learn (and log) the PEW
-        //  capability once per handle. Cached; no consumer yet (Design-Pew §6.2)
-        if (RefreshMediaParams())
-            ProbeProgrammableEarlyWarningSupport();
-
+        RefreshMediaParams();
         m_logger.LogTrace("{Prefix}: Media loaded", LogPrefix);
         return true;
     }

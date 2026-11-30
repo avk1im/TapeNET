@@ -247,11 +247,11 @@ At drive open, once: MODE SENSE(10) page 10h/01h **PC = 01b**; supported ⇔ the
 changeable mask are non-zero. Cached per handle; reset on close. `IsLto5Plus` is no longer consulted for PEW (F3). A drive
 answering ILLEGAL REQUEST is "not supported", silently (Trace).
 
-**As built (ahead of Phase 2):** the probe runs from `LoadMedia` after a successful load — not at open — so the drive
-answers with media in and the result is logged (Information) on every bench mount, yielding H1 data before any consumer
-exists. A failed query **without** media is not cached (a not-ready drive may reject the MODE SENSE regardless of PEW).
-The capability is deliberately **not** yet surfaced in `DriveCapabilities` / the backend contract / gRPC: nothing would
-consume it, and the mechanism label must report what is *used*, not what is *supported* — both land together in Phase 2.
+**As built (ahead of Phase 2):** the probe is **lazy** — evaluated only when PEWS is actually to be set (the setter is
+gated on it), never at open or load. A failed query **without** media is not cached (a not-ready drive may reject the
+MODE SENSE regardless of PEW). The capability is deliberately **not** yet surfaced in `DriveCapabilities` / the backend
+contract / gRPC: nothing would consume it, and the mechanism label must report what is *used*, not what is *supported* —
+both land together in Phase 2.
 
 ### 6.2 Backend contract (`TapeDriveBackend`)
 
