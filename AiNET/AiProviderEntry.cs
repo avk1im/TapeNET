@@ -56,9 +56,9 @@ public sealed record AiProviderEntry(
     /// </summary>
     /// <remarks>
     /// Two entries are the same instance when they share a kind and an
-    ///  endpoint origin. Endpoints are compared on scheme+host+port only,
-    ///  so <c>http://box:11434</c> and <c>http://box:11434/v1</c> do not
-    ///  produce duplicate rows.
+    ///  endpoint identity (see <see cref="EndpointIdentity"/>), so
+    ///  <c>http://box:11434</c> and <c>http://box:11434/v1</c> do not
+    ///  produce duplicate rows, while two local model folders do not collapse.
     /// <para>
     /// Built-in entries exist once per kind, so their identity is the bare kind
     ///  regardless of any endpoint override; this keeps an edited built-in from
@@ -69,7 +69,21 @@ public sealed record AiProviderEntry(
     public string Identity =>
         IsBuiltIn || Endpoint is null
             ? $"{Kind}"
-            : $"{Kind}|{Endpoint.GetLeftPart(UriPartial.Authority).ToLowerInvariant()}";
+            : $"{Kind}|{EndpointIdentity(Endpoint)}";
+
+    /// <summary>
+    /// The comparable part of an endpoint: scheme+host+port (lower-cased) for
+    ///  network endpoints, which may carry a probe-resolved path; the full local
+    ///  path (lower-cased, no trailing separator) for <c>file://</c> endpoints,
+    ///  where the path <i>is</i> the instance.
+    /// </summary>
+    public static string EndpointIdentity(Uri endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        return endpoint.IsFile
+            ? $"{Uri.UriSchemeFile}:{Path.TrimEndingDirectorySeparator(endpoint.LocalPath).ToLowerInvariant()}"
+            : endpoint.GetLeftPart(UriPartial.Authority).ToLowerInvariant();
+    }
 
     /// <summary>
     /// Resolves the label to show, falling back to the descriptor name and

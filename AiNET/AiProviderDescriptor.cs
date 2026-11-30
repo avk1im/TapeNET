@@ -18,13 +18,28 @@ namespace AiNET;
 /// <param name="Capabilities">
 /// The set of <see cref="AiCapabilities"/> this provider type can offer.
 /// </param>
+/// <param name="EndpointKind">
+/// How a host UI should let the user enter the endpoint (URL, file or folder).
+///  Defaults to <see cref="AiEndpointKind.Url"/>.
+/// </param>
+/// <param name="EndpointHint">
+/// Optional short description of what the endpoint must point to
+///  (e.g. <c>"Folder containing genai_config.json"</c>), shown in prompts.
+/// </param>
+/// <param name="EndpointFilter">
+/// Optional file-dialog filter for <see cref="AiEndpointKind.File"/> endpoints,
+///  in <c>"Description (*.ext)|*.ext"</c> form.
+/// </param>
 public sealed record AiProviderDescriptor(
     AiProviderKind Kind,
     AiProviderLocation Location,
     string DisplayName,
     Uri? DefaultEndpoint,
     bool RequiresApiKey,
-    AiCapabilities Capabilities)
+    AiCapabilities Capabilities,
+    AiEndpointKind EndpointKind = AiEndpointKind.Url,
+    string? EndpointHint = null,
+    string? EndpointFilter = null)
 {
     /// <summary>
     /// A sentinel descriptor representing "Do not use any AI provider"

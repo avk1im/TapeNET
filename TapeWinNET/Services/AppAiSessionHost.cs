@@ -31,6 +31,14 @@ public sealed class AppAiSessionHost : IAsyncDisposable
     // ── Public API ─────────────────────────────────────────────────────────
 
     /// <summary>
+    /// The provider catalog TapeWin offers: chat-capable providers only. Help's
+    ///  semantic search uses its own shipped embedding model (see
+    ///  <c>HelpEmbeddingModelLoader</c>), so an embeddings-only provider such as
+    ///  ONNX (in-process) would be a selectable but useless choice.
+    /// </summary>
+    internal static AiProviderCatalog CreateCatalog() => AiProviderCatalog.CreateDefault(AiCapabilities.Chat);
+
+    /// <summary>
     /// The live session, or <c>null</c> if not yet built or the user declined.
     /// </summary>
     public IAiSession? Current => _current;
@@ -54,7 +62,7 @@ public sealed class AppAiSessionHost : IAsyncDisposable
 
         // Give the interaction layer access to the catalog and registries so it
         //  can manage providers and re-probe after the user edits the list.
-        var catalog          = AiProviderCatalog.CreateDefault();
+        var catalog          = CreateCatalog();
         var lanRegistry      = new LanHostsRegistry();
         var providerRegistry = new AiProviderRegistry(catalog, _secretStore);
         _providerRegistry = providerRegistry;
@@ -117,7 +125,7 @@ public sealed class AppAiSessionHost : IAsyncDisposable
 
         var logger = App.LoggerFactory.CreateLogger<AppAiSessionHost>();
         _current = await AiSessionFactory.BuildFromConfigAsync(
-            selected, AiProviderCatalog.CreateDefault(), _interaction ?? new AiInteractionWpf(), ct, logger, _secretStore);
+            selected, CreateCatalog(), _interaction ?? new AiInteractionWpf(), ct, logger, _secretStore);
 
         if (_current is not null)
             SavePreferences(_current.Config, userChoseNone: false);
@@ -172,7 +180,7 @@ public sealed class AppAiSessionHost : IAsyncDisposable
             {
                 var logger = App.LoggerFactory.CreateLogger<AppAiSessionHost>();
                 _current = await AiSessionFactory.TryRestoreAsync(
-                    AiProviderCatalog.CreateDefault(), prefs, ct, logger, _secretStore);
+                    CreateCatalog(), prefs, ct, logger, _secretStore);
                 if (_current is not null)
                 {
                     _setupAttempted = true;

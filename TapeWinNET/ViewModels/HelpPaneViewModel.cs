@@ -4,9 +4,11 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Threading;
 
+using AiNET.Providers;
 using HelpNET.Assistants;
 using HelpNET.Content;
 using HelpNET.Session;
+using Microsoft.Extensions.AI;
 
 using TapeWinNET.Help;
 
@@ -576,7 +578,13 @@ public sealed class HelpPaneViewModel : ViewModelBase, IAsyncDisposable
                 : "AI assistant")
             : null;
         if (providerLabel is not null)
+        {
             SessionInfo?.Invoke(this, $"{providerLabel} is preparing an answer…");
+
+            // In-process local models load on their first request — this can take a while
+            if (App.AiSessionHost.Current?.ChatClient?.GetService<OnnxGenAiChatClient>() is { IsModelLoaded: false })
+                SessionInfo?.Invoke(this, "Loading the local AI model — the first answer may take a while…");
+        }
 
         bool aborted = false;
         try

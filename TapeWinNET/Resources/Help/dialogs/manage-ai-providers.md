@@ -3,13 +3,14 @@ id: dialog.manage-ai-providers
 title: Manage AI Providers
 kind: dialog
 host: ProviderManagerWindow
-keywords: [AI, provider, LLM, Ollama, LM Studio, OpenAI, Azure, Anthropic, API key, chat model, endpoint, disable AI]
+keywords: [AI, provider, LLM, Ollama, LM Studio, OpenAI, Azure, Anthropic, API key, chat model, endpoint, disable AI, ONNX, local model, offline]
 intents:
   - "how do I set up AI help"
   - "choose an AI provider"
   - "disable AI assistance"
   - "change the chat model"
   - "remove a stored API key"
+  - "use AI help offline"
 related:
   - home
 ai_excerpt: true
@@ -32,13 +33,32 @@ The status column shows whether the provider responded. The current provider is 
 Use **Add...**, **Edit...**, **Reset**, **Remove**, **Move Up** and **Move Down**. Built-in providers can
 be edited and disabled, but not removed. Edits to the list are saved immediately, even if you then click **Cancel**.
 
+**Add...** and **Edit...** ask for the address of server-based providers (for example `http://192.168.1.50:11434`).
+For the local ONNX GenAI provider, they open a folder picker instead.
+
+## Local AI model (offline)
+
+**ONNX GenAI (in-process)** runs a downloaded chat model inside TapeWin, with no server and no
+internet connection. Download an ONNX Runtime GenAI model for the CPU, for example the
+`cpu-int4` variant of *Phi-3.5-mini-instruct-onnx*, into its own folder under
+`%USERPROFILE%\ONNX\Models`. The provider looks there by default and lists every model folder it
+finds (a folder containing `genai_config.json`) in **Chat model**. To use another location, select
+the provider, click **Edit...**, and pick either a single model folder or a folder of model folders.
+To keep several locations, add one more ONNX GenAI provider per location with **Add...**.
+The model loads when you ask your first question, which may take a few seconds and several GB of memory.
+Answers are slower than with a server on a GPU, but nothing leaves your computer.
+
+Help's semantic search uses its own built-in embedding model, which needs no setup here.
+The log pane reports once whether it loaded.
+
 ## Test and API keys
 
 **Test** probes the selected provider. **Clear Key** deletes the stored API key from the Windows Credential Manager.
 
 ## Chat model
 
-Pick the chat model to use with the selected provider.
+Pick the chat model to use with the selected provider. The list is enabled when the provider offers
+more than one model, e.g. a server with several models or a folder of local ONNX models.
 
 ## Selecting
 

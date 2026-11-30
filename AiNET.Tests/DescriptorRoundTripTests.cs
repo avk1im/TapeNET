@@ -37,6 +37,68 @@ public class DescriptorRoundTripTests
         Assert.Equal(original.Capabilities,    result.Capabilities);
     }
 
+    // ── Endpoint editing hints ───────────────────────────────────────────────
+
+    [Fact]
+    public void AiProviderDescriptor_EndpointHints_DefaultToUrlWithoutHints()
+    {
+        var descriptor = new AiProviderDescriptor(
+            AiProviderKind.Ollama, AiProviderLocation.Local, "Ollama",
+            new Uri("http://localhost:11434"), false, AiCapabilities.Chat);
+
+        Assert.Equal(AiEndpointKind.Url, descriptor.EndpointKind);
+        Assert.Null(descriptor.EndpointHint);
+        Assert.Null(descriptor.EndpointFilter);
+        Assert.Equal(AiEndpointKind.Url, AiProviderDescriptor.None.EndpointKind);
+    }
+
+    [Fact]
+    public void AiProviderDescriptor_EndpointHints_RoundTrip()
+    {
+        var original = new AiProviderDescriptor(
+            Kind:            AiProviderKind.Onnx,
+            Location:        AiProviderLocation.Local,
+            DisplayName:     "ONNX",
+            DefaultEndpoint: null,
+            RequiresApiKey:  false,
+            Capabilities:    AiCapabilities.Embeddings,
+            EndpointKind:    AiEndpointKind.Folder,
+            EndpointHint:    "Folder containing genai_config.json",
+            EndpointFilter:  "ONNX model (*.onnx)|*.onnx");
+
+        var json   = JsonSerializer.Serialize(original, JsonOpts);
+        var result = JsonSerializer.Deserialize<AiProviderDescriptor>(json, JsonOpts);
+
+        Assert.Equal(original, result);
+    }
+
+    [Fact]
+    public void AiProviderDescriptor_LegacyJsonWithoutEndpointHints_DeserializesToDefaults()
+    {
+        // Shape written before EndpointKind/EndpointHint/EndpointFilter existed
+        const string legacyJson =
+            """{"Kind":1,"Location":0,"DisplayName":"Ollama","DefaultEndpoint":"http://localhost:11434","RequiresApiKey":false,"Capabilities":3}""";
+
+        var result = JsonSerializer.Deserialize<AiProviderDescriptor>(legacyJson, JsonOpts);
+
+        Assert.NotNull(result);
+        Assert.Equal(AiProviderKind.Ollama, result.Kind);
+        Assert.Equal(AiEndpointKind.Url, result.EndpointKind);
+        Assert.Null(result.EndpointHint);
+        Assert.Null(result.EndpointFilter);
+    }
+
+    [Theory]
+    [InlineData(AiEndpointKind.Url)]
+    [InlineData(AiEndpointKind.File)]
+    [InlineData(AiEndpointKind.Folder)]
+    public void AiEndpointKind_RoundTrips(AiEndpointKind kind)
+    {
+        var json   = JsonSerializer.Serialize(kind, JsonOpts);
+        var result = JsonSerializer.Deserialize<AiEndpointKind>(json, JsonOpts);
+        Assert.Equal(kind, result);
+    }
+
     [Fact]
     public void AiProviderConfig_RoundTrips()
     {
@@ -105,6 +167,8 @@ public class DescriptorRoundTripTests
     [InlineData(AiProviderKind.AzureOpenAi)]
     [InlineData(AiProviderKind.Onnx)]
     [InlineData(AiProviderKind.OpenAiCompatible)]
+    [InlineData(AiProviderKind.Ovms)]
+    [InlineData(AiProviderKind.OnnxGenAi)]
     public void AiProviderKind_SerializesAsString(AiProviderKind kind)
     {
         var json   = JsonSerializer.Serialize(kind, JsonOpts);

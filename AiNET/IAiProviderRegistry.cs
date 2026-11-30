@@ -34,6 +34,13 @@ public interface IAiProviderRegistry
     AiProviderDescriptor? DescriptorFor(AiProviderEntry entry);
 
     /// <summary>
+    /// Looks up the compiled descriptor for a provider kind, or <c>null</c> when
+    /// the kind is not present in the catalog. Lets a host tailor its UI (e.g.
+    /// the endpoint editor) before an entry of that kind exists.
+    /// </summary>
+    AiProviderDescriptor? DescriptorFor(AiProviderKind kind);
+
+    /// <summary>
     /// Adds a user-defined provider entry at the end of the list.
     /// </summary>
     /// <returns>

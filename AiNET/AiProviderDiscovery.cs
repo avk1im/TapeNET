@@ -108,7 +108,7 @@ public sealed class AiProviderDiscovery(IAiProviderCatalog catalog, ILogger? log
                 if (provider is null || ep is null)
                     continue;
 
-                var epLabel = ep.IsDefaultPort ? ep.Host : $"{ep.Host}:{ep.Port}";
+                var epLabel = EndpointLabel(ep);
                 tasks.Add(Probe(provider, ep, apiKey: null, epLabel));
             }
         }
@@ -123,7 +123,7 @@ public sealed class AiProviderDiscovery(IAiProviderCatalog catalog, ILogger? log
             foreach (var ep in options.LanEndpoints)
             {
                 // Use host:port as the label so each LAN entry is distinguishable in logs.
-                var epLabel = ep.IsDefaultPort ? ep.Host : $"{ep.Host}:{ep.Port}";
+                var epLabel = EndpointLabel(ep);
                 foreach (var provider in lanProviders)
                     tasks.Add(Probe(provider, ep, apiKey: null, epLabel));
             }
@@ -232,6 +232,15 @@ public sealed class AiProviderDiscovery(IAiProviderCatalog catalog, ILogger? log
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Distinguishes several entries of one kind in progress labels:
+    ///  host[:port] for network endpoints, the local path for <c>file://</c> ones.
+    /// </summary>
+    private static string EndpointLabel(Uri ep) =>
+        ep.IsFile ? ep.LocalPath
+        : ep.IsDefaultPort ? ep.Host
+        : $"{ep.Host}:{ep.Port}";
 
     private async Task<AiProviderProbeResult?> ProbeWithTimeoutAsync(
         IAiProvider provider,
