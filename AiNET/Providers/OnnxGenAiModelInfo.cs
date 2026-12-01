@@ -12,8 +12,19 @@ namespace AiNET.Providers;
 /// <param name="Name">Model name shown to the user: the folder name.</param>
 /// <param name="ModelType">GenAI model type (e.g. <c>phi3</c>, <c>qwen2</c>), when present.</param>
 /// <param name="ContextLength">Model context window in tokens, when present.</param>
-internal sealed record OnnxGenAiModelInfo(string Folder, string Name, string? ModelType, int? ContextLength)
+/// <param name="ExecutionProvider">
+/// GenAI name of the execution provider the model was built for (e.g. <c>OpenVINO</c>,
+///  <c>cuda</c>), read from <c>model.decoder.session_options.provider_options</c>;
+///  <c>null</c> for a CPU model (no provider declared).
+/// </param>
+/// <param name="DeviceType">
+/// The declared <c>device_type</c> provider option (e.g. <c>GPU</c>, <c>NPU</c>), when present.
+/// </param>
+internal sealed record OnnxGenAiModelInfo(string Folder, string Name, string? ModelType, int? ContextLength,
+                                          string? ExecutionProvider = null, string? DeviceType = null)
 {
+    private const string DeviceTypeOption = "device_type";
+
     public const string ConfigFileName = "genai_config.json";
     private const string OnnxPattern   = "*.onnx";
 
@@ -49,6 +60,8 @@ internal sealed record OnnxGenAiModelInfo(string Folder, string Name, string? Mo
 
         string? modelType = null;
         int? contextLength = null;
+        string? executionProvider = null;
+        string? deviceType = null;
         try
         {
             using var stream = File.OpenRead(configPath);
@@ -59,6 +72,7 @@ internal sealed record OnnxGenAiModelInfo(string Folder, string Name, string? Mo
                     modelType = type.GetString();
                 if (model.TryGetProperty("context_length", out var ctx) && ctx.TryGetInt32(out var n) && n > 0)
                     contextLength = n;
+                (executionProvider, deviceType) = ReadDecoderProvider(model);
             }
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
@@ -68,8 +82,38 @@ internal sealed record OnnxGenAiModelInfo(string Folder, string Name, string? Mo
         }
 
         var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-        info = new OnnxGenAiModelInfo(fullPath, Path.GetFileName(fullPath), modelType, contextLength);
+        info = new OnnxGenAiModelInfo(fullPath, Path.GetFileName(fullPath), modelType, contextLength,
+                                      executionProvider, deviceType);
         return true;
+    }
+
+    /// <summary>
+    /// The first provider in <c>decoder.session_options.provider_options</c> (an array of
+    ///  single-key objects such as <c>{ "OpenVINO": { "device_type": "GPU" } }</c>) and its
+    ///  <c>device_type</c>. GenAI tries the providers in order, so the first is the target.
+    /// </summary>
+    private static (string? Provider, string? DeviceType) ReadDecoderProvider(JsonElement model)
+    {
+        if (!model.TryGetProperty("decoder", out var decoder) || decoder.ValueKind != JsonValueKind.Object ||
+            !decoder.TryGetProperty("session_options", out var session) || session.ValueKind != JsonValueKind.Object ||
+            !session.TryGetProperty("provider_options", out var providers) || providers.ValueKind != JsonValueKind.Array)
+            return (null, null);
+
+        foreach (var entry in providers.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object)
+                continue;
+            foreach (var provider in entry.EnumerateObject())
+            {
+                var device = provider.Value.ValueKind == JsonValueKind.Object &&
+                             provider.Value.TryGetProperty(DeviceTypeOption, out var d) &&
+                             d.ValueKind == JsonValueKind.String
+                    ? d.GetString()
+                    : null;
+                return (provider.Name, string.IsNullOrWhiteSpace(device) ? null : device);
+            }
+        }
+        return (null, null);
     }
 
     /// <summary>
@@ -125,13 +169,4 @@ internal sealed record OnnxGenAiModelInfo(string Folder, string Name, string? Mo
         error        = null;
         return true;
     }
-
-    /// <summary>
-    /// Picks the model named <paramref name="modelId"/> (case-insensitive) from
-    ///  <paramref name="models"/>, falling back to the first one when the id is
-    ///  empty or unknown. <paramref name="models"/> must not be empty.
-    /// </summary>
-    public static OnnxGenAiModelInfo Select(IReadOnlyList<OnnxGenAiModelInfo> models, string? modelId) =>
-        models.FirstOrDefault(m => string.Equals(m.Name, modelId, StringComparison.OrdinalIgnoreCase))
-        ?? models[0];
 }

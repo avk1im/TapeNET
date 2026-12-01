@@ -15,7 +15,9 @@ namespace AiNET.Providers;
 /// The model and tokenizer are loaded lazily on the first request (seconds, GBs
 ///  of RAM) and released on <see cref="Dispose"/>. Hosts can check
 ///  <see cref="IsModelLoaded"/> (via <c>GetService&lt;OnnxGenAiChatClient&gt;()</c>)
-///  to tell the user the first answer will be slow.
+///  to tell the user the first answer will be slow. The model is loaded for the
+///  execution provider its <c>genai_config.json</c> declares, on the device chosen
+///  by the provider (see <see cref="OnnxExecutionProviders.LoadModel"/>).
 /// </para>
 /// <para>
 /// Generation is serialized (one generator per model at a time) and runs on a
@@ -38,6 +40,8 @@ public sealed class OnnxGenAiChatClient : IChatClient
     private readonly OnnxGenAiChatTemplate _template;
     private readonly int _maxLength;
     private readonly int _maxOutputTokens;
+    private readonly string? _device;
+    private readonly string? _cacheDir;
 
     // Guards model load/use/disposal: one generation at a time.
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -50,12 +54,15 @@ public sealed class OnnxGenAiChatClient : IChatClient
     private volatile bool _disposed;
 
     internal OnnxGenAiChatClient(OnnxGenAiModelInfo info, string modelId,
-                                 OnnxGenAiChatTemplate template, int maxLength, int maxOutputTokens)
+                                 OnnxGenAiChatTemplate template, int maxLength, int maxOutputTokens,
+                                 string? device = null, string? cacheDir = null)
     {
         _info            = info;
         _template        = template;
         _maxLength       = maxLength;
         _maxOutputTokens = maxOutputTokens;
+        _device          = device;
+        _cacheDir        = cacheDir;
         Metadata = new ChatClientMetadata(ProviderName, new Uri(info.Folder), modelId);
     }
 
@@ -72,6 +79,9 @@ public sealed class OnnxGenAiChatClient : IChatClient
     internal OnnxGenAiChatTemplate Template => _template;
     internal int MaxLength => _maxLength;
     internal int MaxOutputTokens => _maxOutputTokens;
+    internal string? Device => _device;
+    internal string? CacheDir => _cacheDir;
+    internal string? ExecutionProvider => _info.ExecutionProvider;
 
     // ───────────────────────────────────────────────────────────────────────
     //  IChatClient
@@ -272,7 +282,7 @@ public sealed class OnnxGenAiChatClient : IChatClient
         if (_model is not null && _tokenizer is not null)
             return (_model, _tokenizer);
 
-        var model = new Model(_info.Folder);
+        var model = OnnxExecutionProviders.LoadModel(_info, _device, _cacheDir);
         try
         {
             var tokenizer = new Tokenizer(model);

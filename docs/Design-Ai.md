@@ -24,7 +24,7 @@
 | Item | Value |
 |---|---|
 | TFM | `net8.0`, `AllowUnsafeBlocks` (CsWin32 pointer signatures) |
-| Packages | `Microsoft.Extensions.AI` / `.Abstractions` / `.OpenAI` 10.11.0, `Azure.AI.OpenAI` 2.1.0, `Anthropic.SDK` 5.10.0, `Microsoft.Extensions.Http` 8.*, `Microsoft.ML.OnnxRuntime` 1.31.1, `Microsoft.ML.OnnxRuntimeGenAI` 0.19.0 (CPU; shares the ORT native runtime; used by the ONNX GenAI chat provider, see §4.1), `Microsoft.ML.Tokenizers` 2.0.1, `Microsoft.Windows.CsWin32` 0.3.367 (private) |
+| Packages | `Microsoft.Extensions.AI` / `.Abstractions` / `.OpenAI` 10.11.0, `Azure.AI.OpenAI` 2.1.0, `Anthropic.SDK` 5.10.0, `Microsoft.Extensions.Http` 8.*, `Microsoft.ML.OnnxRuntime` 1.31.1, `Microsoft.ML.OnnxRuntimeGenAI` 0.19.0 (CPU flavor by default; both via the repo-root `OnnxRuntime.targets`, see §4.1), `Microsoft.ML.Tokenizers` 2.0.1, `Microsoft.Windows.CsWin32` 0.3.367 (private) |
 | Consumers | `HelpNET`, `FclAiNET`, `TapeWinNET`, `FclAiNET.Test` |
 | Tests | `AiNET.Tests` (xUnit) |
 
@@ -47,12 +47,14 @@ AiNET/
   IAiInteraction.cs
   IAiSession.cs / AiSession.cs
   AiSessionFactory.cs
+  AiChatModelId.cs               chat model variant ids ("model [variant: description]") and stored-id matching
   IAiSecretStore.cs              + AiSecretKey, AiSecretStore.CreateDefault()
   CredentialManagerSecretStore.cs, InMemorySecretStore.cs, NativeMethods.txt
   LanHostsRegistry.cs            legacy lan-hosts.json, now only a migration source
   Providers/                     Ollama, LmStudio, Onnx (+ OnnxEmbeddingGenerator), OpenAiCompatible, Ovms,
 								 OpenAi, AzureOpenAi, Anthropic,
-								 OnnxGenAi (+ OnnxGenAiChatClient, OnnxGenAiPromptFormatter, OnnxGenAiModelInfo)
+								 OnnxGenAi (+ OnnxGenAiChatClient, OnnxGenAiPromptFormatter, OnnxGenAiModelInfo,
+								 OnnxGenAiModelVariant, OnnxExecutionProviders)
   Internal/OpenAiModelProbe.cs   shared GET /v1/models probe (incl. HTTP 410 "retired" handling)
 ```
 
@@ -103,7 +105,7 @@ public interface IAiSession : IAsyncDisposable
 | `OllamaProvider` | Ollama / Local | `http://localhost:11434` | ✓ | ✓ | Models via `/api/tags`. |
 | `LmStudioProvider` | LmStudio / Local | `http://localhost:1234` | ✓ | ✓ | OpenAI-compatible `/v1/*`. The source comments still say "Phase 1 stub". The adapter works through the OpenAI-compatible base, but it has no dedicated tests. |
 | `OnnxProvider` | Onnx / Local | `file:///…/model.onnx` | — | ✓ in-process | `BertTokenizer` from `vocab.txt` (or `Options["VocabPath"]`). Supports 2-D and 3-D outputs (3-D outputs are mean-pooled), with L2 normalization. `EndpointKind = File` (`*.onnx` filter). |
-| `OnnxGenAiProvider` | OnnxGenAi / Local | `%USERPROFILE%\ONNX\Models` (`file:///…`) | ✓ in-process | — | ONNX Runtime GenAI on the CPU (e.g. Phi-3.5-mini-instruct int4). `EndpointKind = Folder`: a model folder, or a models root whose model subfolders are reported as chat models and selected by `ChatModelId`. The probe checks the folder layout only, and the model loads lazily on the first request. No tool calling (tools are ignored). `Options`: `ChatTemplate` (`auto`/`model`/`phi3`/`chatml`), `MaxLength` (prompt+output cap, default 8192; bounds the KV cache), `MaxOutputTokens` (default 1024). See §4.1. |
+| `OnnxGenAiProvider` | OnnxGenAi / Local | `%USERPROFILE%\ONNX\Models` (`file:///…`) | ✓ in-process | — | ONNX Runtime GenAI on the CPU (e.g. Phi-3.5-mini-instruct int4), or on a GPU/NPU for models built for OpenVINO or CUDA. `EndpointKind = Folder`: a model folder, or a models root whose model subfolders are reported as chat models and selected by `ChatModelId`; multi-device models are listed once per device. The probe checks the folder layout and the execution provider only, and the model loads lazily on the first request. No tool calling (tools are ignored). `Options`: `ChatTemplate` (`auto`/`model`/`phi3`/`chatml`), `MaxLength` (prompt+output cap, default 8192; bounds the KV cache), `MaxOutputTokens` (default 1024), `CacheDir` (OpenVINO compiled-model cache). See §4.1. |
 | `OpenAiCompatibleProvider` | OpenAiCompatible / LAN | user-supplied | ✓ | ✓ | Generic LAN gateway (vLLM, LocalAI, …). |
 | `OvmsProvider` | Ovms / LAN | user-supplied | ✓ | ✓ | Subclass of the OpenAI-compatible adapter that routes to OVMS's `/v3` OpenAI API. |
 | `OpenAiProvider` | OpenAi / Cloud | `https://api.openai.com` | ✓ | ✓ | Real `GET /v1/models` probe, so an invalid key is rejected up front. |
@@ -114,7 +116,7 @@ public interface IAiSession : IAsyncDisposable
 
 ### 4.1 ONNX GenAI chat provider
 
-Runs a chat model in-process on the CPU, with no server and no network. Together with Help's bundled ONNX embedder, this gives TapeWin a fully offline hybrid **Rag** mode (see [Design-TapeWinHelp.md](Design-TapeWinHelp.md)). It is kept separate from `OnnxProvider` (embeddings) because the runtime, model format and endpoint kind all differ.
+Runs a chat model in-process, with no server and no network: on the CPU, or on a GPU/NPU when the model was built for an ONNX Runtime execution provider (see *Hardware acceleration*). Together with Help's bundled ONNX embedder, this gives TapeWin a fully offline hybrid **Rag** mode (see [Design-TapeWinHelp.md](Design-TapeWinHelp.md)). It is kept separate from `OnnxProvider` (embeddings) because the runtime, model format and endpoint kind all differ.
 
 **Runtime and packaging**
 
@@ -123,7 +125,7 @@ Runs a chat model in-process on the CPU, with no server and no network. Together
   - Moving to GenAI 0.20+ requires bumping ORT to 1.32.0 in AiNET, HelpNET and HelpIndexBuilder together; otherwise the build fails with NU1605 downgrade errors.
   - Guarded by `OnnxRuntimeCoexistenceTests`.
 - Footprint (win-x64): `onnxruntime-genai.dll` (9.3 MB) plus the managed wrapper (0.1 MB). `onnxruntime.dll` was already shipped.
-- CPU only. The GPU variants (`.DirectML`, `.Cuda`) are mutually exclusive packages and need their own model folders; they could later be selected through a build property.
+- CPU by default. GPU support is selected at build time, see *Hardware acceleration*.
 - Model files are not shipped; the user downloads one (see below).
 
 **Endpoint and probe**
@@ -131,8 +133,8 @@ Runs a chat model in-process on the CPU, with no server and no network. Together
 - `OnnxGenAiModelInfo.TryFindModels` resolves the endpoint:
   - A folder holding `genai_config.json` is a model folder. If its config is broken, that error is reported rather than falling back to a models-root lookup.
   - Otherwise the folder's valid immediate subfolders (`genai_config.json` plus at least one `*.onnx`) are its models, sorted by name. Other subfolders, such as an embedding model, are skipped.
-- `CreateChatClient` picks the model named by `ChatModelId` (case-insensitive) and falls back to the first. A single model folder is always used as is. The client reports the folder name as its model id.
-- The probe checks the folder layout only. `new OnnxGenAiProvider(validateLoad: true)` also loads each model and tokenizer for diagnostics. It is a constructor parameter because probes receive no `AiProviderConfig`; the catalog registers the default (`false`).
+- `CreateChatClient` picks the model (variant, see *Hardware acceleration*) named by `ChatModelId` (case-insensitive) and falls back to the first. A single model folder is always used as is. The client reports the variant id (the folder name, plus a device suffix for multi-device models) as its model id.
+- The probe checks the folder layout and that each model's execution provider is available; it lists one chat model per variant. Models whose provider is unavailable are skipped; if none is left, the probe is unhealthy with that provider's error. `new OnnxGenAiProvider(validateLoad: true)` also loads each variant and its tokenizer for diagnostics. It is a constructor parameter because probes receive no `AiProviderConfig`; the catalog registers the default (`false`).
 - `genai_config.json` supplies `model.type` (template fallback) and `model.context_length` (token cap).
 
 **Chat client (`OnnxGenAiChatClient`; pure helpers in `OnnxGenAiPromptFormatter`)**
@@ -155,6 +157,30 @@ Runs a chat model in-process on the CPU, with no server and no network. Together
 - **Tools:** `ChatOptions.Tools` are ignored, so `FclAiTranslator` treats the model as tool-less and validates its plain-text output.
 - **Performance** (Intel Core Ultra 9 285K, Phi-3.5-mini int4): model load ≈ 1–2 s with a warm file cache; short replies in well under a second; ≈ 3 GB RAM.
 
+**Hardware acceleration (`OnnxExecutionProviders`, `OnnxGenAiModelVariant`)**
+
+- **The execution provider (EP) follows the model.** A GenAI model is built for one EP and declares it in `genai_config.json` (`model.decoder.session_options.provider_options`, read into `OnnxGenAiModelInfo.ExecutionProvider`/`DeviceType`; none = CPU). Models are not portable across EPs: a generic CPU model (GroupQueryAttention) loads on OpenVINO but produces garbage. Hence AiNET only makes the declared EP usable and lets the user pick the device.
+- **Build switches** (`OnnxRuntime.targets` at the repo root, imported by AiNET, HelpNET, HelpIndexBuilder, AiNET.Tests and TapeWinNET; it owns all ORT package references and versions):
+
+  | Property | Effect |
+  |---|---|
+  | `OnnxRuntimeFlavor=Cpu` (default) | `Microsoft.ML.OnnxRuntime` + `Microsoft.ML.OnnxRuntimeGenAI` |
+  | `OnnxRuntimeFlavor=Cuda` | `Microsoft.ML.OnnxRuntime.Gpu` + `Microsoft.ML.OnnxRuntimeGenAI.Cuda` (the flavors are mutually exclusive). Needs CUDA 12 and cuDNN 9 on the machine; the native libraries add ~1 GB. |
+  | `OnnxOpenVinoPlugin=true` | Adds `Intel.ML.OnnxRuntime.EP.OpenVINO` (plugin EP plus the OpenVINO runtime, ~215 MB) on top of either flavor. On for AiNET.Tests; opt-in for TapeWin (`packaging\build-packages.ps1 -OpenVino`). |
+
+- **Availability** (`TryEnsureAvailable`): CPU always. OpenVINO: the plugin DLL is registered with ORT's process-wide environment (`OrtEnv.RegisterExecutionProviderLibrary`) once per process, on first use; GenAI shares that environment and so sees the plugin's devices. Without the plugin GenAI fails with "OpenVINO execution provider is not supported in this build", so AiNET reports a hint instead. CUDA: `onnxruntime_providers_cuda.dll` must be present (else a hint to build with `-p:OnnxRuntimeFlavor=Cuda`). Other EPs are left to GenAI.
+- **Devices and variants:** OpenVINO devices come from `OrtEnv.GetEpDevices()` (`ov_device`, `FULL_DEVICE_NAME`, `DEVICE_TYPE`). Only devices of the model's declared class are offered (a GPU-compiled model fails on the NPU); a model with no device of its class is reported unhealthy (or skipped in a models root) with an error naming the class. Discrete GPUs come first: plain `GPU` means `GPU.0`, often the slower iGPU. A model with several devices yields one chat model per device, `"<model> [<device id>: <device name>]"`, e.g. `phi-3.5-mini-instruct-openvino-gpu [GPU.1: Intel(R) Arc(TM) Pro B60 Graphics (dGPU)]`, so the host's existing model selector doubles as a device selector (`Options` are not persisted by hosts). A model with one device (or a CPU/CUDA model) keeps its plain name. The id format and matching live in the generic `AiChatModelId` (`Format`, `GetModel`, `GetVariant`, `Match`). `Match` tries the exact id, then case-insensitive, then the same model and variant key (the device name may change with a driver), then the same model's first (preferred) id. `Select`, `AiSessionFactory` (build and `TryRestoreAsync`) and TapeWin's provider manager all use it, so a stored variant survives device changes, and a bare model name maps to the preferred device.
+- **Loading** (`LoadModel`): `new Config(folder)`, then for OpenVINO only `device_type` (the variant's device) and `cache_dir` are overridden, so the model's own options (e.g. `enable_causallm`) stay in effect. The compiled-model cache defaults to `%LocalAppData%\AiNET\OpenVINO\cache` (`Options["CacheDir"]`; empty disables it). It costs a model-sized blob per model and device (~2 GB for Phi-3.5-mini).
+- **Measurements** (Core Ultra 9 285K, Phi-3.5-mini int4, greedy):
+
+  | Model / device | Load | Generation |
+  |---|---|---|
+  | CPU model, CPU | 1–2 s | ~21 tok/s |
+  | OpenVINO model, iGPU (`GPU.0`) | 8 s | ~23 tok/s |
+  | OpenVINO model, Arc Pro B60 (`GPU.1`) | 8 s cold, ~2 s cached | ~115 tok/s |
+
+- The OpenVINO int4 quantization answers some prompts differently from the CPU model (e.g. "Reply with exactly the word: pong" → "Ping"), so the OpenVINO integration tests use a different check prompt.
+
 **Getting a model** — the reference model is `microsoft/Phi-3.5-mini-instruct-onnx`, folder `cpu_and_mobile/cpu-int4-awq-block-128-acc-level-4` (≈ 2.8 GB). Place it in its own subfolder of `%USERPROFILE%\ONNX\Models`:
 
 ```powershell
@@ -176,6 +202,27 @@ dotnet test AiNET.Tests --filter FullyQualifiedName~OnnxGenAi
 ```
 
 Other GenAI CPU models (e.g. Qwen2.5 Instruct ONNX builds) work the same way. Set `ChatTemplate=chatml` if GenAI does not understand their own template.
+
+**Getting an OpenVINO model** — OpenVINO-built GenAI models are published through Foundry Local, whose catalog lists them only after the OpenVINO EP is registered. With Python 3 (tested with 3.14, `foundry-local-sdk` 2.5.0):
+
+```powershell
+python -m venv $env:TEMP\flvenv; & $env:TEMP\flvenv\Scripts\pip install foundry-local-sdk
+@'
+import os
+from foundry_local_sdk import FoundryLocalManager, Configuration
+FoundryLocalManager.initialize(Configuration(app_name="onnxdl", model_cache_dir=os.environ["TEMP"] + r"\flcache"))
+m = FoundryLocalManager.instance
+m.download_and_register_eps(["OpenVINOExecutionProvider"])
+m.get_catalog().get_model_variant("Phi-3.5-mini-instruct-openvino-gpu:2").download()   # ≈ 2 GB
+'@ | & $env:TEMP\flvenv\Scripts\python -
+# Move ...\flcache\Microsoft\Phi-3.5-mini-instruct-openvino-gpu-2\v2 to
+#  %USERPROFILE%\ONNX\Models\phi-3.5-mini-instruct-openvino-gpu
+
+# OpenVINO integration tests use ONNX_GENAI_OV_MODEL_PATH, else the latest OpenVINO phi-<version> folder there
+dotnet test AiNET.Tests --filter FullyQualifiedName~OnnxGenAiOpenVino
+```
+
+The `-openvino-npu` variants target the NPU the same way; NVIDIA users pick CUDA-built models (e.g. the `cuda` folders of `microsoft/Phi-3.5-mini-instruct-onnx`) and build with `-p:OnnxRuntimeFlavor=Cuda`.
 
 ## 5. Provider registry
 
@@ -241,7 +288,7 @@ Implementations: `TapeWinNET.Services.AiInteractionWpf` (dialogs + `ProviderMana
 
 | Method | Prompts? | Used by | Behavior |
 |---|---|---|---|
-| `TryRestoreAsync(catalog, prefs, ct, logger?, secretStore?)` | **never** | TapeWinNET lazy start | Restores `prefs.LastProviderKind/LastEndpoint/LastChatModelId` with the stored key. Returns `null` if any of these hold: nothing is stored, the provider is unknown, a required key is missing, the probe is unhealthy, or the stored chat model is no longer offered. |
+| `TryRestoreAsync(catalog, prefs, ct, logger?, secretStore?)` | **never** | TapeWinNET lazy start | Restores `prefs.LastProviderKind/LastEndpoint/LastChatModelId` with the stored key. Returns `null` if any of these hold: nothing is stored, the provider is unknown, a required key is missing, the probe is unhealthy, or the stored chat model is no longer offered (a changed variant of it is accepted, see `AiChatModelId.Match`). |
 | `BuildFromConfigAsync(config, catalog, interaction, ct, …)` | key only | provider manager selection | Skips discovery and selection. Runs a credential/verification loop: prompt for the key if needed, probe, retry only on auth failure. Then builds the session. |
 | `BuildAsync(autouseLast, catalog, interaction, prefs, ct, …, registry?)` | yes | console host, legacy | Full flow: optionally try the last-used provider, then run discovery. It auto-uses a single healthy provider (`AutoUseIfSingle`); otherwise it calls `ChooseProviderAsync`. Then it calls `BuildFromConfigAsync`. A convenience overload builds the default catalog. |
 
@@ -275,7 +322,10 @@ A `null` result always means "no AI for now". Consumers must handle it: HelpNET 
 | `OnnxProviderTests` / `OnnxIntegrationTests` | Descriptor (incl. `File` endpoint kind), probe, vocab handling; real model when `ONNX_MODEL_PATH` is set. |
 | `OnnxRuntimeCoexistenceTests` | ORT and ORT GenAI native libraries load side by side (pinned ORT version). Must not dispose an `OgaHandle` (it shuts GenAI down process-wide). |
 | `OnnxGenAiProviderTests` / `OnnxGenAiPromptFormatterTests` | Descriptor (incl. default models root), catalog registration and the chat-only catalog filter, folder and models-root probe, model selection by `ChatModelId`, option parsing, lazy client; chat templates, token budget, search-option mapping. |
-| `OnnxGenAiIntegrationTests` | Real GenAI model from `ONNX_GENAI_MODEL_PATH`, else the latest `phi-<version>` folder under `%USERPROFILE%\ONNX\Models` (lookup covered by `OnnxGenAiModelFixtureTests`): probe of the folder and of its parent as a models root, replies, system prompt, streaming, output limit, cancellation, built-in template, dispose during generation. |
+| `OnnxGenAiIntegrationTests` | Real GenAI CPU model from `ONNX_GENAI_MODEL_PATH`, else the latest CPU `phi-<version>` folder under `%USERPROFILE%\ONNX\Models` (lookup covered by `OnnxGenAiModelFixtureTests`): probe of the folder and of its parent as a models root, replies, system prompt, streaming, output limit, cancellation, built-in template, dispose during generation. |
+| `AiChatModelIdTests` | Variant id formatting and splitting, stored-id matching (exact, case, renamed description, gone variant, model gone). |
+| `OnnxExecutionProvidersTests` | Declared EP parsing, device class filtering (discrete first, composite selections), no device of the declared class, variant listing and selection (fake device resolver), unavailable CUDA EP in probe and client factory, cache-folder option. |
+| `OnnxGenAiOpenVinoTests` | Real OpenVINO GenAI model from `ONNX_GENAI_OV_MODEL_PATH`, else the latest OpenVINO `phi-<version>` folder under `%USERPROFILE%\ONNX\Models` (skipped without one or without a device of its class): device variants in the probe, replies and streaming on the preferred device, another device selected by id without cache. |
 | `AiProviderEntryIdentityTests` | Entry identity: network endpoints by origin, `file://` endpoints by full path; two model folders can be added to the registry, the same one only once. |
 | `OpenAiCompatibleIntegrationTests` | Live LAN server via `remote-test-settings.json` / `AINET_REMOTE_*` (auto-skip). |
 | `CloudProviderTests` | Cloud descriptors, catalog registration, key-less auth-failure probes, Anthropic's null embedder. |

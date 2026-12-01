@@ -27,10 +27,7 @@ public sealed class OnnxGenAiModelFixture : IDisposable
 
     public OnnxGenAiModelFixture()
     {
-        var path = Environment.GetEnvironmentVariable(EnvModelPath);
-        path = string.IsNullOrWhiteSpace(path)
-            ? FindLatestModel(DefaultModelsRoot, DefaultModelPrefix)
-            : Path.GetFullPath(path.Trim().Trim('"'));
+        var path = ResolveModelPath(EnvModelPath, executionProvider: null);
         if (path is null)
             return;
 
@@ -53,19 +50,35 @@ public sealed class OnnxGenAiModelFixture : IDisposable
     // ── Default model lookup ───────────────────────────────────────────────────────
 
     /// <summary>
+    /// The model folder named by the environment variable <paramref name="envModelPath"/>, else
+    ///  the latest-version <see cref="DefaultModelPrefix"/> model under <see cref="DefaultModelsRoot"/>
+    ///  built for <paramref name="executionProvider"/>; <c>null</c> when there is none.
+    /// </summary>
+    internal static string? ResolveModelPath(string envModelPath, string? executionProvider)
+    {
+        var path = Environment.GetEnvironmentVariable(envModelPath);
+        return string.IsNullOrWhiteSpace(path)
+            ? FindLatestModel(DefaultModelsRoot, DefaultModelPrefix, executionProvider)
+            : Path.GetFullPath(path.Trim().Trim('"'));
+    }
+
+    /// <summary>
     /// The valid GenAI model folder under <paramref name="root"/> named
     ///  <c>&lt;prefix&gt;&lt;version&gt;…</c> with the highest version (e.g. <c>phi-4-mini</c>
-    ///  over <c>phi-3.5-mini-instruct-cpu-int4</c>); ties are broken by name.
+    ///  over <c>phi-3.5-mini-instruct-cpu-int4</c>); ties are broken by name. Only models
+    ///  built for <paramref name="executionProvider"/> count (<c>null</c>: CPU models).
     ///  <c>null</c> when there is none.
     /// </summary>
-    internal static string? FindLatestModel(string root, string prefix)
+    internal static string? FindLatestModel(string root, string prefix, string? executionProvider = null)
     {
         if (!Directory.Exists(root))
             return null;
 
         return Directory.EnumerateDirectories(root, prefix + "*")
             .Select(dir => (Dir: dir, Version: ParseVersion(Path.GetFileName(dir), prefix)))
-            .Where(c => c.Version is not null && OnnxGenAiModelInfo.TryRead(c.Dir, out _, out _))
+            .Where(c => c.Version is not null &&
+                        OnnxGenAiModelInfo.TryRead(c.Dir, out var info, out _) &&
+                        string.Equals(info.ExecutionProvider, executionProvider, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(c => c.Version)
             .ThenBy(c => c.Dir, StringComparer.OrdinalIgnoreCase)
             .Select(c => c.Dir)
@@ -95,7 +108,7 @@ public sealed class OnnxGenAiModelFixture : IDisposable
 /// <code>
 /// $env:ONNX_GENAI_MODEL_PATH = "$env:USERPROFILE\ONNX\Models\phi-3.5-mini-instruct-cpu-int4"
 /// </code>
-///  otherwise the latest-version <c>phi-&lt;version&gt;…</c> model folder under
+///  otherwise the latest-version <c>phi-&lt;version&gt;…</c> CPU model folder under
 ///  <c>%USERPROFILE%\ONNX\Models</c>. Skipped when neither yields a model.
 /// Reference model: <c>microsoft/Phi-3.5-mini-instruct-onnx</c>,
 ///  <c>cpu_and_mobile/cpu-int4-awq-block-128-acc-level-4</c> (≈2.7 GB).

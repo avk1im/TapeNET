@@ -87,13 +87,15 @@ public static class AiSessionFactory
                 if (probeResult.IsHealthy)
                 {
                     // Guard against a saved model id the provider no longer offers
-                    //  (e.g. after a service renames or retires a model).
+                    //  (e.g. after a service renames or retires a model, or a device
+                    //  variant changes; see AiChatModelId.Match).
                     //  Falling back to a discovered model beats failing on first use.
                     if (chatModelId is not null &&
                         probeResult.DiscoveredChatModels.Count > 0 &&
                         !probeResult.DiscoveredChatModels.Contains(chatModelId))
                     {
-                        var replacement = probeResult.DiscoveredChatModels[0];
+                        var replacement = AiChatModelId.Match(chatModelId, probeResult.DiscoveredChatModels)
+                                          ?? probeResult.DiscoveredChatModels[0];
                         logger.LogWarning(
                             "Last-used chat model '{ChatModel}' is no longer offered by '{Provider}' — falling back to '{Replacement}'.",
                             chatModelId, provider.Descriptor.DisplayName, replacement);
@@ -246,13 +248,21 @@ public static class AiSessionFactory
         }
 
         // The stored model must still be offered; otherwise the selection no longer works.
+        //  A changed variant of it (e.g. its device) is fine; see AiChatModelId.Match.
         var chatModelId = preferences.LastChatModelId;
         if (chatModelId is not null && probe.DiscoveredChatModels.Count > 0 &&
             !probe.DiscoveredChatModels.Contains(chatModelId))
         {
-            logger.LogWarning("Stored chat model '{ChatModel}' is no longer offered by '{Provider}'.",
-                chatModelId, provider.Descriptor.DisplayName);
-            return null;
+            if (AiChatModelId.Match(chatModelId, probe.DiscoveredChatModels) is not { } match)
+            {
+                logger.LogWarning("Stored chat model '{ChatModel}' is no longer offered by '{Provider}'.",
+                    chatModelId, provider.Descriptor.DisplayName);
+                return null;
+            }
+
+            logger.LogInformation("Stored chat model '{ChatModel}' is now offered as '{Match}' by '{Provider}'.",
+                chatModelId, match, provider.Descriptor.DisplayName);
+            chatModelId = match;
         }
 
         var config = new AiProviderConfig(

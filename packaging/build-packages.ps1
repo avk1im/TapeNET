@@ -45,6 +45,11 @@
 .PARAMETER Runtime
 	Target runtime identifier. Defaults to win-x64.
 
+.PARAMETER OpenVino
+	Ship the OpenVINO execution provider plugin with TapeWin (-p:OnnxOpenVinoPlugin=true, ~215 MB):
+	Intel GPU/NPU acceleration for OpenVINO-built ONNX GenAI help chat models
+	(docs\Design-Ai.md section 4.1). Off by default to keep the installer small.
+
 .EXAMPLE
 	pwsh packaging\build-packages.ps1
 
@@ -53,6 +58,9 @@
 
 .EXAMPLE
 	pwsh packaging\build-packages.ps1 -SkipPublish
+
+.EXAMPLE
+	pwsh packaging\build-packages.ps1 -OpenVino
 #>
 [CmdletBinding()]
 param(
@@ -60,7 +68,8 @@ param(
 	[string]$Version,
 	[switch]$SkipPublish,
 	[switch]$AllowLexicalHelp,
-	[string]$Runtime = 'win-x64'
+	[string]$Runtime = 'win-x64',
+	[switch]$OpenVino
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,24 +85,29 @@ $commonDist    = Join-Path $distDir 'common'
 
 # One entry per shipped app. Native = DLLs that MUST sit next to the exe after a RID-specific
 #  publish; a missing one fails only at runtime on the tester's machine, so we check here.
+#  Props = extra MSBuild properties for dotnet publish.
 $apps = [ordered]@{
 	tapecon = @{
 		Title   = 'tapecon (CLI)'
 		Project = Join-Path $repoRoot 'TapeConNET\TapeConNET.csproj'
 		Exe     = 'tapecon.exe'
 		Native  = @('libzstd.dll')
+		Props   = @()
 	}
 	tapewin = @{
 		Title   = 'TapeWin (WPF GUI)'
 		Project = Join-Path $repoRoot 'TapeWinNET\TapeWinNET.csproj'
 		Exe     = 'TapeWin.exe'
-		Native  = @('libzstd.dll', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll')
+		Native  = @('libzstd.dll', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll') +
+			@(if ($OpenVino) { 'onnxruntime_providers_openvino_plugin.dll', 'openvino.dll' })
+		Props   = @(if ($OpenVino) { '-p:OnnxOpenVinoPlugin=true' })
 	}
 	tapesvc = @{
 		Title   = 'tapesvc (remote service)'
 		Project = Join-Path $repoRoot 'TapeServiceNET\TapeServiceNET.csproj'
 		Exe     = 'tapesvc.exe'
 		Native  = @('libzstd.dll')
+		Props   = @()
 	}
 }
 
@@ -144,6 +158,7 @@ function Publish-App([string]$key) {
 		-p:PublishDocumentationFile=false `
 		-p:PublishReferencesDocumentationFiles=false `
 		-p:SatelliteResourceLanguages=en `
+		@($app.Props) `
 		-o $out `
 		--nologo
 	if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $($app.Title) (exit code $LASTEXITCODE)." }

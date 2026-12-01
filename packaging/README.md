@@ -47,7 +47,8 @@ version you intend to ship. Collect both installers from `packaging\installers\`
    `<app>\licenses\<package>\` and writes `<app>\licenses\_packages.csv` (Id, Version, License,
    LicenseFiles). Use the CSV to review `THIRD-PARTY-NOTICES.md` after dependency changes.
 5. **Verifies** each output: the executable, the native DLLs (`libzstd.dll` everywhere;
-   `onnxruntime.dll` and `onnxruntime_providers_shared.dll` for TapeWin), and TapeWin's `HelpModel\`.
+   `onnxruntime.dll` and `onnxruntime_providers_shared.dll` for TapeWin, plus the OpenVINO plugin
+   with `-OpenVino`), and TapeWin's `HelpModel\`.
 6. **Compiles** `tapesvc.iss`, then `tapenet.iss` (which embeds the tapesvc installer).
 
 ### Options
@@ -59,10 +60,12 @@ version you intend to ship. Collect both installers from `packaging\installers\`
 | `-SkipPublish` | Reuse `dist\` and only recompile the `.iss` scripts. |
 | `-AllowLexicalHelp` | Package TapeWin without the help embedding model; help then runs without semantic search. |
 | `-Runtime <rid>` | Target runtime identifier (default `win-x64`). |
+| `-OpenVino` | Ship the OpenVINO execution provider plugin with TapeWin (`-p:OnnxOpenVinoPlugin=true`, ~215 MB): Intel GPU/NPU acceleration for OpenVINO-built ONNX GenAI help chat models (`docs\Design-Ai.md` §4.1). Review `THIRD-PARTY-NOTICES.md` against the collected licenses before shipping it. |
 
 ```powershell
 pwsh packaging\build-packages.ps1 -Version 2.0.0.300   # explicit version
 pwsh packaging\build-packages.ps1 -SkipPublish         # iterate on the .iss scripts only
+pwsh packaging\build-packages.ps1 -OpenVino            # TapeWin with Intel GPU/NPU acceleration
 ```
 
 ### Versions
