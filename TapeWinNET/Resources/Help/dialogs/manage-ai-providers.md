@@ -48,6 +48,13 @@ To keep several locations, add one more ONNX GenAI provider per location with **
 The model loads when you ask your first question, which may take a few seconds and several GB of memory.
 Answers are slower than with a server on a GPU, but nothing leaves your computer.
 
+If your TapeWin build includes OpenVINO support, models built for OpenVINO (for example
+*Phi-3.5-mini-instruct-openvino-gpu*) run on an Intel GPU or NPU, several times faster. Such a model
+appears in **Chat model** once per device, for example
+`phi-3.5-mini-instruct-openvino-gpu [GPU.1: Intel(R) Arc(TM) Pro B60 Graphics (dGPU)]`, with the
+discrete GPU first; pick the entry to choose the device. Its first load on a device takes longer;
+later loads use a cache.
+
 Help's semantic search uses its own built-in embedding model, which needs no setup here.
 The log pane reports once whether it loaded.
 

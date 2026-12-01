@@ -1,0 +1,42 @@
+<Project>
+
+  <!--
+	ONNX Runtime packages, shared by every project that references them directly (AiNET, HelpNET,
+	 HelpIndexBuilder, TapeWinNET, AiNET.Tests) so all agree on one native onnxruntime.dll.
+	 See docs/Design-Ai.md, "Hardware acceleration".
+
+	Switches (set on the command line, e.g. -p:OnnxRuntimeFlavor=Cuda, or in Directory.Build.props):
+	 OnnxRuntimeFlavor   Cpu (default) | Cuda. Cuda swaps in Microsoft.ML.OnnxRuntime.Gpu and
+						  Microsoft.ML.OnnxRuntimeGenAI.Cuda, which run models built for the "cuda"
+						  provider; needs an NVIDIA GPU with the CUDA 12 runtime and cuDNN 9 installed.
+						  The two flavors are mutually exclusive: they ship different onnxruntime.dll.
+	 OnnxOpenVinoPlugin  true | false (default). Adds the Intel OpenVINO plugin execution provider
+						  (~215 MB of native DLLs), which runs OpenVINO-built GenAI models on Intel
+						  GPUs and NPUs. Works with either flavor; AiNET registers it at run time.
+
+	Per-project opt-in (set in the project before or after the import):
+	 OnnxRuntimeGenAI    true to also reference ONNX Runtime GenAI (in-process chat models).
+  -->
+  <PropertyGroup>
+	<OnnxRuntimeVersion>1.31.1</OnnxRuntimeVersion>
+	<OnnxRuntimeGenAIVersion>0.19.0</OnnxRuntimeGenAIVersion>
+	<OnnxOpenVinoPluginVersion>1.8.1</OnnxOpenVinoPluginVersion>
+	<OnnxRuntimeFlavor Condition="'$(OnnxRuntimeFlavor)' == ''">Cpu</OnnxRuntimeFlavor>
+	<OnnxOpenVinoPlugin Condition="'$(OnnxOpenVinoPlugin)' == ''">false</OnnxOpenVinoPlugin>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(OnnxRuntimeFlavor)' != 'Cuda'">
+	<PackageReference Include="Microsoft.ML.OnnxRuntime" Version="$(OnnxRuntimeVersion)" />
+	<PackageReference Include="Microsoft.ML.OnnxRuntimeGenAI" Version="$(OnnxRuntimeGenAIVersion)" Condition="'$(OnnxRuntimeGenAI)' == 'true'" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(OnnxRuntimeFlavor)' == 'Cuda'">
+	<PackageReference Include="Microsoft.ML.OnnxRuntime.Gpu" Version="$(OnnxRuntimeVersion)" />
+	<PackageReference Include="Microsoft.ML.OnnxRuntimeGenAI.Cuda" Version="$(OnnxRuntimeGenAIVersion)" Condition="'$(OnnxRuntimeGenAI)' == 'true'" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(OnnxOpenVinoPlugin)' == 'true'">
+	<PackageReference Include="Intel.ML.OnnxRuntime.EP.OpenVINO" Version="$(OnnxOpenVinoPluginVersion)" />
+  </ItemGroup>
+
+</Project>

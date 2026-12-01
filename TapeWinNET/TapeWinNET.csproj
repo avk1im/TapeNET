@@ -26,6 +26,9 @@
   </PropertyGroup>
 
   <Import Project="..\Versioning.targets" />
+  <!-- ONNX Runtime flavor and the opt-in OpenVINO plugin EP for GPU-accelerated in-process chat
+       (-p:OnnxOpenVinoPlugin=true, -p:OnnxRuntimeFlavor=Cuda); see OnnxRuntime.targets. -->
+  <Import Project="..\OnnxRuntime.targets" />
 
   <ItemGroup>
     <Compile Remove="Services\BackupProgressHandler.cs" />
@@ -78,8 +81,9 @@
 		  Inputs="@(EmbeddedResource->WithMetadataValue('Extension', '.md'));$(HelpEmbeddingModelDir)\model.onnx;$(HelpEmbeddingModelDir)\vocab.txt;$(MSBuildProjectFullPath)"
 		  Outputs="$(HelpEmbeddingsOutDir)embeddings.bin">
 	<!-- The builder is a build-time tool: strip the RID-specific publish properties. Passing
-		 SelfContained=true without a RuntimeIdentifier fails the nested build (NETSDK1031). -->
-	<MSBuild Projects="$(HelpIndexBuilderProject)" Targets="Build" Properties="Configuration=Release" RemoveProperties="Platform;RuntimeIdentifier;SelfContained;LocSourceDir">
+		 SelfContained=true without a RuntimeIdentifier fails the nested build (NETSDK1031).
+		 The ONNX Runtime switches are stripped too: the builder is restored for the default CPU flavor. -->
+	<MSBuild Projects="$(HelpIndexBuilderProject)" Targets="Build" Properties="Configuration=Release" RemoveProperties="Platform;RuntimeIdentifier;SelfContained;LocSourceDir;OnnxRuntimeFlavor;OnnxOpenVinoPlugin">
 	  <Output TaskParameter="TargetOutputs" PropertyName="HelpIndexBuilderPath" />
 	</MSBuild>
 	<Exec Command="dotnet &quot;$(HelpIndexBuilderPath)&quot; --content &quot;$(MSBuildProjectDirectory)\Resources\Help&quot; --model &quot;$(HelpEmbeddingModelDir)\model.onnx&quot; --vocab &quot;$(HelpEmbeddingModelDir)\vocab.txt&quot; --model-id $(HelpEmbeddingModelId) --dim $(HelpEmbeddingDimension) --max-tokens $(HelpEmbeddingMaxTokens) --output &quot;$(HelpEmbeddingsOutDir.TrimEnd('\'))&quot;" />

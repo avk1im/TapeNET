@@ -14,8 +14,9 @@
 	-->
   </PropertyGroup>
 
+  <Import Project="..\..\..\OnnxRuntime.targets" />
+
   <ItemGroup>
-	<PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.31.1" />
 	<PackageReference Include="Microsoft.ML.Tokenizers"  Version="2.0.1" />
   </ItemGroup>
 

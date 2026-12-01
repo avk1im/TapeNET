@@ -314,9 +314,7 @@ public partial class ProviderManagerWindow : Window, IHelpPaneHost
                 : row.IsCurrent ? _current?.ChatModelId
                 : row.Entry.PinnedChatModelId;
 
-            ModelBox.SelectedItem = preferred is not null && models.Contains(preferred)
-                ? preferred
-                : models[0];
+            ModelBox.SelectedItem = AiChatModelId.Match(preferred, models) ?? models[0];
         }
         finally
         {

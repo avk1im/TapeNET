@@ -6,7 +6,8 @@ namespace AiNET.Providers;
 /// <summary>
 /// Provider adapter for in-process <b>ONNX Runtime GenAI</b> chat models
 ///  (e.g. <c>microsoft/Phi-3.5-mini-instruct-onnx</c>). No server and no network:
-///  the model runs inside the host process on the CPU.
+///  the model runs inside the host process, on the CPU or, for models built for
+///  an accelerator, on a GPU or NPU (see <see cref="OnnxExecutionProviders"/>).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -24,8 +25,15 @@ namespace AiNET.Providers;
 ///  The default endpoint is <see cref="DefaultModelsRoot"/>.
 /// </para>
 /// <para>
+/// <b>Hardware acceleration:</b> a model runs on the execution provider declared in its
+///  <c>genai_config.json</c> (CPU when none). When that provider offers several devices
+///  (e.g. an OpenVINO model on a machine with an integrated and a discrete GPU), the model
+///  is reported once per device, as <c>&lt;name&gt; [&lt;device&gt;: &lt;hardware&gt;]</c>,
+///  preferred device first. Models whose provider is unavailable are not reported.
+/// </para>
+/// <para>
 /// <b>Options</b> (all optional): <see cref="OptionChatTemplate"/>,
-///  <see cref="OptionMaxLength"/>, <see cref="OptionMaxOutputTokens"/>.
+///  <see cref="OptionMaxLength"/>, <see cref="OptionMaxOutputTokens"/>, <see cref="OptionCacheDir"/>.
 /// </para>
 /// </remarks>
 /// <param name="validateLoad">
@@ -56,6 +64,13 @@ public sealed class OnnxGenAiProvider(bool validateLoad = false) : IAiProvider
     ///  Default <see cref="OnnxGenAiChatClient.DefaultMaxOutputTokens"/>.
     /// </summary>
     public const string OptionMaxOutputTokens = "MaxOutputTokens";
+
+    /// <summary>
+    /// Key in <see cref="AiProviderConfig.Options"/> for the folder caching compiled models of
+    ///  accelerated (OpenVINO) models, which speeds up later loads. Empty disables the cache.
+    ///  Default <see cref="OnnxExecutionProviders.DefaultCacheDir"/>.
+    /// </summary>
+    public const string OptionCacheDir = "CacheDir";
 
     // ── Descriptor ────────────────────────────────────────────────────────────
 
@@ -88,8 +103,9 @@ public sealed class OnnxGenAiProvider(bool validateLoad = false) : IAiProvider
     /// <inheritdoc/>
     /// <remarks>
     /// Checks the folder layout only (<c>genai_config.json</c> plus at least one
-    ///  <c>*.onnx</c>, in the folder itself or in its immediate subfolders); the
-    ///  multi-GB models are <b>not</b> loaded unless <see cref="ValidateLoad"/> is set.
+    ///  <c>*.onnx</c>, in the folder itself or in its immediate subfolders) and that each
+    ///  model's execution provider is available, listing its devices; the multi-GB models
+    ///  are <b>not</b> loaded unless <see cref="ValidateLoad"/> is set.
     /// </remarks>
     public async Task<AiProviderProbeResult> ProbeAsync(Uri endpoint, string? apiKey, CancellationToken ct)
     {
@@ -104,14 +120,21 @@ public sealed class OnnxGenAiProvider(bool validateLoad = false) : IAiProvider
                     OnnxProvider.FileUriToPath(endpoint), out var models, out _, out var error))
                 return Unhealthy(endpoint, sw, error);
 
+            // Registering an EP plugin and enumerating its devices may take a moment.
+            var (variants, epError) = await Task.Run(() =>
+                (OnnxGenAiModelVariant.List(models, out var e), e), ct).ConfigureAwait(false);
+            if (variants.Count == 0)
+                return Unhealthy(endpoint, sw, epError ?? "No usable ONNX Runtime GenAI model found.");
+
             if (ValidateLoad)
             {
                 await Task.Run(() =>
                 {
-                    foreach (var info in models)
+                    foreach (var variant in variants)
                     {
                         ct.ThrowIfCancellationRequested();
-                        using var model     = new Microsoft.ML.OnnxRuntimeGenAI.Model(info.Folder);
+                        using var model     = OnnxExecutionProviders.LoadModel(
+                            variant.Model, variant.Device, OnnxExecutionProviders.DefaultCacheDir);
                         using var tokenizer = new Microsoft.ML.OnnxRuntimeGenAI.Tokenizer(model);
                     }
                 }, ct).ConfigureAwait(false);
@@ -121,7 +144,7 @@ public sealed class OnnxGenAiProvider(bool validateLoad = false) : IAiProvider
             return new AiProviderProbeResult(
                 _descriptor, endpoint,
                 IsHealthy:                 true,
-                DiscoveredChatModels:      [.. models.Select(m => m.Name)],
+                DiscoveredChatModels:      [.. variants.Select(v => v.Id)],
                 DiscoveredEmbeddingModels: [],
                 Latency:      sw.Elapsed,
                 ErrorMessage: null);
@@ -141,11 +164,11 @@ public sealed class OnnxGenAiProvider(bool validateLoad = false) : IAiProvider
     /// <inheritdoc/>
     /// <remarks>
     /// Cheap: validates the folder layout and returns a client that loads the
-    ///  model lazily on its first request. For a models root, the subfolder named
-    ///  by <see cref="AiProviderConfig.ChatModelId"/> is used (else the first by name);
-    ///  a single model folder is used as is. The client reports the folder name
-    ///  as its model id. Returns <c>null</c> for a non-file endpoint or when no
-    ///  model is found.
+    ///  model lazily on its first request. <see cref="AiProviderConfig.ChatModelId"/>
+    ///  selects a model of a models root and/or its device (see <see cref="OnnxGenAiModelVariant.Select"/>);
+    ///  else the first model on its preferred device. The client reports the selected
+    ///  id as its model id. Returns <c>null</c> for a non-file endpoint or when no
+    ///  usable model is found.
     /// </remarks>
     public IChatClient? CreateChatClient(AiProviderConfig config)
     {
@@ -154,16 +177,22 @@ public sealed class OnnxGenAiProvider(bool validateLoad = false) : IAiProvider
                 OnnxProvider.FileUriToPath(config.Endpoint), out var models, out _, out _))
             return null;
 
-        var info     = OnnxGenAiModelInfo.Select(models, config.ChatModelId);
+        var variants = OnnxGenAiModelVariant.List(models, out _);
+        if (variants.Count == 0)
+            return null;
+
+        var variant  = OnnxGenAiModelVariant.Select(variants, config.ChatModelId);
         var options  = config.Options;
         var template = OnnxGenAiPromptFormatter.ParseTemplate(GetOption(options, OptionChatTemplate));
 
         return new OnnxGenAiChatClient(
-            info,
-            modelId:         info.Name,
+            variant.Model,
+            modelId:         variant.Id,
             template:        template,
             maxLength:       GetPositiveInt(options, OptionMaxLength) ?? OnnxGenAiChatClient.DefaultMaxLength,
-            maxOutputTokens: GetPositiveInt(options, OptionMaxOutputTokens) ?? OnnxGenAiChatClient.DefaultMaxOutputTokens);
+            maxOutputTokens: GetPositiveInt(options, OptionMaxOutputTokens) ?? OnnxGenAiChatClient.DefaultMaxOutputTokens,
+            device:          variant.Device,
+            cacheDir:        GetOption(options, OptionCacheDir) ?? OnnxExecutionProviders.DefaultCacheDir);
     }
 
     /// <inheritdoc/>
