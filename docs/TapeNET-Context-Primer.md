@@ -255,7 +255,12 @@ TapeDrive.EarlyWarning turns all of this into the one signal that matters — "s
 exactly room for the TOC" — piecewise: before the physical landmark it translates the reported figure
 through the calibrated curve; after it, it **trusts the byte-count** down the measured runway and ignores
 reported entirely. That tail rule is what protects LTO-3's 437 MB of writable tape, which its collapsed
-report would otherwise abandon.
+report would otherwise abandon. One exception keeps it safe: a landmark first sensed on the first write after a
+mount or seek (an append to a cartridge whose EOD is already past EW) may have been crossed earlier, so its
+byte-count is capped by the curve sampled at that moment (`docs/Design-Pew.md` §7.3). The engine lives in
+`EarlyWarningTracker` (sequencing, reserve, clamp), `EarlyWarningStrategy`/`CurveStrategy` (the arithmetic and
+the mechanism selection) and `EwLandmark` (where EW — and, reserved, programmable EW — first fired); `TapeDrive`
+delegates to it.
 
 **What it brings:** a trustworthy figure instead of a guess, and a cartridge filled to its real end —
 without calibration a backup must stop at the drive's physical early warning and abandon the entire unknown

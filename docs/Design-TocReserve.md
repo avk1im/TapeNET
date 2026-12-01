@@ -1,7 +1,9 @@
 # Design-TocReserve — a TOC reserve that follows the TOC
 
 _Little sister of Design-TocLocation. Status: **implemented** (toc-reserve branch: Groups A–D, then §9 Steps 1–3). This
-document describes the design as built; §8 records how it got there._
+document describes the design as built; §8 records how it got there. Since then the EW engine moved into
+`EarlyWarningTracker` (Design-Pew §7.4): `PlanWriteAgainstTocReserve` → `PlanAgainstTocReserve`,
+`ClampWriteToEarlyWarning` → `Clamp`, the pending raise → `Raise`/`ApplyPending`._
 
 ## 0. Problem and goal
 

@@ -19,7 +19,8 @@ public enum EarlyWarningMechanism
     /// <summary>The drive's built-in, fixed early-warning zone (Win32 EOTWarningZoneSize / hardware EW).</summary>
     HardwareEarlyWarning,
 
-    /// <summary>SCSI Programmable Early Warning (PEWS) — host-configured trip point (LTO-5+).</summary>
+    /// <summary>SCSI Programmable Early Warning (PEWS) — host-configured trip point (LTO-5+, some
+    ///  firmware-updated LTO-4; support is probed, not inferred from the generation).</summary>
     ProgrammableEarlyWarning
 }
 

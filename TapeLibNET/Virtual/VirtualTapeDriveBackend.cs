@@ -1302,8 +1302,9 @@ public partial class VirtualTapeDriveBackend : TapeDriveBackend
 
     #region *** Tapemark Operations ***
 
-    public override bool WriteFilemarks(uint count, out bool ew)
+    public override bool WriteFilemarks(uint count, out bool pew, out bool ew)
     {
+        pew = false; // PEW emulation not implemented (yet)
         ew = false;
         ResetError();
 
@@ -1328,8 +1329,9 @@ public partial class VirtualTapeDriveBackend : TapeDriveBackend
         return true;
     }
 
-    public override bool WriteSetmarks(uint count, out bool ew)
+    public override bool WriteSetmarks(uint count, out bool pew, out bool ew)
     {
+        pew = false; // PEW emulation not implemented (yet)
         ew = false;
         ResetError();
 

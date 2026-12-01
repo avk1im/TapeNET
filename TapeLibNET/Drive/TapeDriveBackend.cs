@@ -286,11 +286,17 @@ public abstract class TapeDriveBackend : ErrorManageableBase, IDisposable
 
     #region *** Abstract Tapemark Operations ***
 
-    /// <summary>Writes <paramref name="count"/> filemarks at the current position.</summary>
-    public abstract bool WriteFilemarks(uint count, out bool ew);
+    /// <summary>
+    /// Writes <paramref name="count"/> filemarks at the current position. Mirrors the data-write
+    ///  <see cref="Write"/> early-warning contract: <paramref name="pew"/> reports the programmable early
+    ///  warning (SSC ASC/ASCQ 00/07) and <paramref name="ew"/> reports ONLY the drive's built-in physical
+    ///  EW — the two are never merged, so a PEW cannot be mistaken for the physical EW landmark.
+    /// </summary>
+    public abstract bool WriteFilemarks(uint count, out bool pew, out bool ew);
 
-    /// <summary>Writes <paramref name="count"/> setmarks at the current position.</summary>
-    public abstract bool WriteSetmarks(uint count, out bool ew);
+    /// <summary>Writes <paramref name="count"/> setmarks at the current position. EW flags as in
+    ///  <see cref="WriteFilemarks"/>.</summary>
+    public abstract bool WriteSetmarks(uint count, out bool pew, out bool ew);
 
     #endregion
 

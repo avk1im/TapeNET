@@ -3,6 +3,12 @@
 Complete design specification for the capacity-estimation and early-warning subsystem of `TapeDrive`.
 This document complements the TapeNET Context Primer and follows its conventions.
 
+> **Code map update (Design-Pew §7.4):** the engine described here has since been extracted from `TapeDrive` into
+> `EarlyWarningTracker` (sequencing: `EvaluateLogicalEarlyWarning` → `Evaluate`, `ClampWriteToEarlyWarning` → `Clamp`),
+> `CurveStrategy` (`EstimateActualRemainingCore` → `EstimateRemaining`; mechanism selection → `EarlyWarningStrategy.Select`)
+> and `EwLandmark` (the EW anchor/zone-entry/carry fields). The behavior is unchanged except for the uncertain-landmark
+> rule (Design-Pew §7.3, F10). Member names below are the historical ones.
+
 ## Objective
 
 Maximize the reliability of the **remaining-content-capacity** estimate, in service of two concrete user
@@ -147,7 +153,7 @@ crossed. Key design points:
     (every 64 MB of host bytes) so it never runs per write.
   - **After physical EW** → byte-count down from the measured EW→EOM distance and fire when the estimated
     actual remaining `≤ desired`. Handles the common *small* desired-reserve case, precisely.
-- **PEW stays internal** — `IsProgrammableEarlyWarning` is `protected`; PEW is an implementation detail of the
+- **PEW stays internal** — `IsProgrammableEarlyWarning` is `internal`; PEW is an implementation detail of the
   logical-EW mapping (and a Phase-2 anchor), never surfaced 1:1 to callers.
 - **Block-position accounting, not a byte sum** — bytes-after-physical-EW is measured from the drive's
   authoritative logical block position (`blocks × BlockSize`), **not** a host byte counter. Host bytes are an
@@ -852,11 +858,12 @@ help/usage documents the new flags.
 
 ### Deferred — Phase 2 (PEW), out of scope here
 
-Implementing SCSI PEWS (Device Configuration Extension page `0x10/0x01`) on LTO-5+ to place a host-chosen
-landmark earlier than the fixed physical EW — converting the imprecise before-EW (curve) regime into the precise
-byte-counted regime — remains future work, confined to the `TapeDrive` / `TapeCalibration` layer. The model
-already reserves a nullable PEW curve (`LogicalPew → PewToSet`) and the `pew` write flag for it; no API changes
-above are required to add it later.
+Implementing SCSI PEWS (Device Configuration Extension page `0x10/0x01`) on PEW-capable drives (LTO-5+, some
+firmware-updated LTO-4) to place a host-chosen landmark earlier than the fixed physical EW — converting the
+imprecise before-EW (curve) regime into a guarded, landmark-checked regime — remains future work, confined to the
+`TapeDrive` / `TapeCalibration` layer. The model reserves only the `pew` write flag (data AND tapemark writes) and
+the internal `IsProgrammableEarlyWarning` latch for it; `TapeCalibration` has NO PEW members yet. No API changes
+above are required to add it later. See [Design-Pew](Design-Pew.md) for the design and plan.
 
 ---
 
